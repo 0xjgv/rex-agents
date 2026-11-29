@@ -141,6 +141,38 @@ def trust_claude(directory, config=None):
         raise Error(f"Cannot write {path}: {exc}") from exc
 
 
+def codex_trust(directory):
+    """Codex's invocation-only trust for directory. Codex splits dotted override keys literally, so the quoted path
+    goes inside a TOML value."""
+    return ["-c", "projects={" + toml_string(str(directory)) + '={trust_level="trusted"}}']
+
+
+def trampoline(cwd, argv):
+    """A remote launch's host-local work, done on the worker's host: (directory, argv for os.execv).
+
+    argv is what launch builds, `/usr/bin/env KEY=VALUE ... claude|codex ...`, with the bare harness name."""
+    directory = working_directory(cwd)
+    at = next((i for i, a in enumerate(argv) if i and not re.match(ENV_KEY + "=", a)), 0)
+    if argv[0] != "/usr/bin/env" or argv[at] not in HARNESS.values():
+        raise Error("Invalid worker command: expected /usr/bin/env [KEY=VALUE ...] claude|codex ...")
+    kind = argv[at]
+    executable = shutil.which(kind)
+    if not executable:
+        raise Error(f"Missing executable: {kind}")
+    argv = [*argv[:at], executable, *argv[at + 1:]]
+    if kind == "claude":
+        # The worker runs on its driver's config dir, which this host may not have.
+        config = dict(a.split("=", 1) for a in argv[1:at]).get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
+        if config and not Path(config).expanduser().is_dir():
+            raise Error(f"Claude config directory does not exist on this host: {config}. "
+                        "Launch with --env CLAUDE_CONFIG_DIR=DIR naming one that does")
+        trust_claude(directory, config)
+    else:
+        at = argv.index("--no-daemon") + 1
+        argv[at:at] = codex_trust(directory)
+    return directory, argv
+
+
 def native_identity():
     """The calling agent conversation as (kind, id), or None for a human shell."""
     codex = os.environ.get("CODEX_THREAD_ID")
@@ -506,8 +538,7 @@ class Integration:
         else:
             argv = [executable, *(["resume"] if resume else []), "--no-daemon"]
         if kind == "codex":
-            # Codex splits dotted override keys literally; put the quoted path inside a TOML value.
-            argv += ["-c", "projects={" + toml_string(str(directory)) + '={trust_level="trusted"}}']
+            argv += codex_trust(directory)
         else:
             # A worker that prompts for permissions holds a bypass-mode driver's SendMessage until it accepts them,
             # so the caller's --settings cannot turn that off.

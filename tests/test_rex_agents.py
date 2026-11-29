@@ -1286,6 +1286,58 @@ class ResumeTests(Base):
         self.assertEqual(self.argv(self.app.splits()[-1])[-2:], ["--", "hi"])
 
 
+class ExecTests(Base):
+    """`_exec` runs in a remote worker's pane, on the worker's host."""
+
+    def exec(self, cwd, *argv):
+        """Exit status, (path, argv) given to os.execv or None, directory given to os.chdir or None, and stderr."""
+        with mock.patch.object(cli.os, "execv") as execv, mock.patch.object(cli.os, "chdir") as chdir, \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            code = cli.main(["_exec", str(cwd), "--", *argv])
+        return (code, execv.call_args and execv.call_args.args, chdir.call_args and chdir.call_args.args[0],
+                err.getvalue())
+
+    def test_claude_trusts_the_directory_in_the_named_config_dir_then_execs(self):
+        work, config = self.home/"work", self.tmp/"cfg"
+        work.mkdir()
+        config.mkdir()
+        argv = ["/usr/bin/env", "R=/r", f"CLAUDE_CONFIG_DIR={config}", "claude", "--name", "w", "--", "a -- b"]
+        code, execv, chdir, err = self.exec("~/work", *argv)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(chdir, work.resolve())
+        self.assertEqual(execv, ("/usr/bin/env", [*argv[:3], "/bin/agent", *argv[4:]]))
+        self.assertEqual(json.loads((config/".claude.json").read_text()),
+                         {"projects": {str(work.resolve()): {"hasTrustDialogAccepted": True}}})
+        self.assertFalse((self.home/".claude.json").exists())
+
+    def test_codex_gets_the_trust_a_local_launch_passes(self):
+        argv = ["/usr/bin/env", "R=/r", "codex", "resume", "--no-daemon", "-m", "gpt-6.1-sol", "--", "cx-1", "go"]
+        code, execv, chdir, err = self.exec(self.cwd, *argv)
+        self.assertEqual((code, err, chdir), (0, "", self.cwd.resolve()))
+        self.assertEqual(execv, ("/usr/bin/env", [
+            "/usr/bin/env", "R=/r", "/bin/agent", "resume", "--no-daemon", "-c",
+            f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}', *argv[5:]]))
+
+    def test_failures_exit_2_without_exec(self):
+        config, found = self.tmp/"no-cfg", str(self.tmp)
+        claude = ["/usr/bin/env", "claude", "--name", "w"]
+        named = [claude[0], f"CLAUDE_CONFIG_DIR={config}", *claude[1:]]  # the worker's own value wins
+        for cwd, argv, environ, which, error in (
+                (self.tmp/"missing", claude, found, "/bin/agent", "Working directory does not exist"),
+                (self.cwd, claude, str(config), "/bin/agent", f"{config}. Launch with --env CLAUDE_CONFIG_DIR="),
+                (self.cwd, named, found, "/bin/agent", f"{config}. Launch with --env CLAUDE_CONFIG_DIR="),
+                (self.cwd, claude, found, None, "Missing executable: claude"),
+                (self.cwd, ["/usr/bin/env", "sh", "-c", "id"], found, "/bin/agent", "Invalid worker command")):
+            os.environ["CLAUDE_CONFIG_DIR"] = environ
+            with self.subTest(error=error), mock.patch.object(core.shutil, "which", return_value=which):
+                code, execv, chdir, err = self.exec(cwd, *argv)
+                self.assertEqual((code, execv, chdir), (2, None, None))
+                self.assertTrue(err.startswith("rex-agents: "), err)
+                self.assertIn(error, err)
+        self.assertFalse(config.exists())
+        self.assertFalse((self.tmp/".claude.json").exists())
+
+
 class HookTests(Base):
     def setUp(self):
         super().setUp()
@@ -1510,6 +1562,23 @@ class ProcessBoundaryTests(Base):
         self.assertEqual(helped.returncode, 0)
         self.assertIn("launch", helped.stdout)
         self.assertNotIn("focus", helped.stdout)
+
+    def test_real_exec_becomes_the_worker(self):
+        shims = self.tmp/"bin"
+        shims.mkdir()
+        (shims/"claude").write_text('#!/bin/sh\npwd -P\nprintf "%s|" "$A" "$@"\n')
+        (shims/"claude").chmod(0o755)
+        env = {"HOME": str(self.home), "PATH": f"{shims}{os.pathsep}{os.defpath}"}
+        argv = [sys.executable, str(CLI), "_exec", str(self.cwd), "--", "/usr/bin/env", "A=1", "claude", "--", "x -- y"]
+        worker = subprocess.run(argv, capture_output=True, text=True, env=env)
+        self.assertEqual((worker.returncode, worker.stderr), (0, ""))
+        self.assertEqual(worker.stdout, f"{self.cwd.resolve()}\n1|--|x -- y|")
+        self.assertEqual(core.read(self.home/".claude.json"),
+                         {"projects": {str(self.cwd.resolve()): {"hasTrustDialogAccepted": True}}})
+        argv[3] = str(self.tmp/"missing")
+        failed = subprocess.run(argv, capture_output=True, text=True, env=env)
+        self.assertEqual((failed.returncode, failed.stdout), (2, ""))
+        self.assertIn("rex-agents: Working directory does not exist", failed.stderr)
 
 
 if __name__ == "__main__":

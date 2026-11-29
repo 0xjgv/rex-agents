@@ -1,10 +1,11 @@
 """Command-line entry points."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
-from .core import Error, Integration, decode
+from .core import Error, Integration, decode, trampoline
 from .install import install, installed
 
 
@@ -55,6 +56,9 @@ def parser():
     hook = commands.add_parser("_hook", help=argparse.SUPPRESS)
     hook.add_argument("kind", choices=("claude-code", "codex"))
     hook.add_argument("event")
+    execute = commands.add_parser("_exec", help=argparse.SUPPRESS)
+    execute.add_argument("cwd")
+    execute.add_argument("argv", nargs="+")
     return p
 
 
@@ -86,12 +90,18 @@ def main(argv=None):
             if not installed():
                 return 0
             result = app.hook(args.kind, args.event, decode(sys.stdin.read()))
+        elif args.command == "_exec":
+            # A remote worker's pane: check and trust its directory on this host, then become the worker.
+            directory, argv = trampoline(args.cwd, args.argv)
+            os.chdir(directory)
+            os.execv(argv[0], argv)
         if result is not None:
             print(json.dumps(result, indent=2))
         return 0
     except (Error, OSError, ValueError) as exc:
         print(f"rex-agents: {exc}", file=sys.stderr)
-        return 1
+        # A failed trampoline ends its pane, and only `wait` sees this status.
+        return 2 if args.command == "_exec" else 1
 
 
 if __name__ == "__main__":
