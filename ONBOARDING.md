@@ -8,7 +8,7 @@ Rex agents launches native interactive Claude Code and Codex workers into a Rex 
 - `rex-agents cleanup` closes the calling driver's workers, and the workers session once it is empty.
 - A hook sends a driver-owned Claude worker's AskUserQuestion or Reason `ask_user` to its driver instead of the human. It pops up a Reason notification when a worker blocks on a permission prompt (Claude and Codex).
 
-Find agents with `reason-network who` or MCP `list_team`. Message them with MCP `send_message`. Earlier versions also had `list`, `send`, `focus`, `navigation`, `doctor`, remote hosts, and Rex palette actions. Those are removed.
+Find agents with `reason-network who` or MCP `list_team`. Message them with MCP `send_message`. Earlier versions also had `list`, `send`, `focus`, `navigation`, `doctor`, an older remote-host design, and Rex palette actions. Those are removed. Workers on another machine now use `launch --host`.
 
 ## Choose model and effort
 
@@ -40,6 +40,37 @@ Grouped panes run left to right in launch order. Each row has the same height, a
 The result returns the session ID, pane IDs, the pane label, and `registration: pending`. The worker is ready when it messages you. A new Codex installation may first show its hook trust dialog.
 
 With no placement option, workers open in the driver's tab, in balanced columns of up to three on its right, and the driver keeps its full height. One column takes the right third. Two or more columns share the right half, all the same width. Each new worker goes to the shortest column, leftmost on a tie, and rows in a column stay equal. When every column holds three, the next worker opens a new column, and the last column's lowest worker moves above it: 3 workers sit in one column, 4 sit 2+2, 6 sit 3+3, and 7 sit 3+2+2. A worker that has focus is never moved. Placement reads the live layout. When a worker closes, Rex gives its space to a neighbor and nothing rebalances, so sizes can end up uneven. When the last worker closes, the driver regains the full width. Workers in other tabs or sessions, such as a workers session from an earlier version, do not affect placement. Pane labels (`rex-agents:<owner>:<name>`) remain the authoritative record. Human launches follow the same rule. Launches never take focus. Workers share the driver's session, so the skill tells them to leave its name alone, and the `SessionStart` hook tells them again, since Rex's own hook asks every agent to name the session. `cleanup` kills a session only if it emptied it.
+
+## Workers on another machine
+
+`--host HOST` opens the worker on another machine's Rex server. HOST is a label from `rex hosts`, such as `mini`, or a server address. The worker's pane, process, and files live on HOST. Its record, `wait`, and `cleanup` stay with the driver.
+
+```sh
+rex-agents launch --name mini-review --host mini --cwd '~/Code/rex-agents' \
+  --model claude-opus-5-5 --effort high --task-file /tmp/review-task.txt
+```
+
+Before the first launch to a host:
+
+1. Install rex-agents there, so `rex-agents` is on the PATH its interactive shell sets. `install` links it into `~/.local/bin`.
+2. Install the worker's harness there and log in to it.
+3. For a Claude worker, check that HOST has the driver's `CLAUDE_CONFIG_DIR` at the same path. If it does not, pass `--env CLAUDE_CONFIG_DIR=DIR` naming one HOST has.
+
+`--cwd` names a directory on HOST. Quote a path that starts with `~`, so your shell leaves it for HOST to expand. Any other path is made absolute on the driver's machine and checked on HOST. The driver reads `--task-file` and passes its text.
+
+With no placement option, the worker opens in a new session on HOST named after it. `--new-session LABEL`, `--group NAME`, and `--with WORKER` work as they do on the driver's server, but on HOST. `--tab` is refused, because it means a tab of the driver's session.
+
+The pane runs `rex-agents _exec`. It checks the directory, trusts it for the harness, finds the harness on HOST's PATH, and then becomes the worker. If a check fails, the pane closes at once with exit status 2.
+
+A name stays unique per driver across hosts. Launch refuses a name with a pane on the driver's server, on HOST, or on the host its record names.
+
+`status` and `status --all` list workers on the driver's server and on every host the records name. Each row from another host carries `host`. A host that does not answer is listed under `unreachable`, and `status` exits 1. `wait --name` and `cleanup --name` go to the worker's host. `cleanup` covers every host the driver used, and a host that does not answer comes back under `uncertain`. Read a remote worker's screen with `rex -S HOST capture -s SESSION -b BLOCK --trim`.
+
+Limits:
+
+- A remote worker reaches its driver over Reason only. Claude's native `SendMessage` works on one machine.
+- `resume` reopens a remote Claude worker's conversation unless the worker ran `/clear`. A remote Codex worker cannot resume, because its SessionStart hook runs on HOST and cannot write the driver's record.
+- `launch.lock` orders launches on one machine. Two drivers on different machines can both launch the same name onto one host.
 
 ## Worker protocol
 
@@ -117,6 +148,8 @@ Install adds CLI and skill symlinks into this checkout and its own hook entries.
 **`Launch outcome uncertain`:** Rex may have created the pane. Look for its label with `rex block ls --json`. A retry refuses while the labeled pane exists. If the split timed out locally, Rex may still be creating the pane, so wait a few seconds and check again before retrying.
 
 Launch trusts the worker's directory before opening its pane. Codex gets an invocation-only config override; Claude records `hasTrustDialogAccepted` in `~/.claude.json`.
+
+**A worker on another host ended at once:** `wait` shows its exit code. 2 means `rex-agents _exec` refused to start it, because the directory, the Claude config dir, or the harness is missing on that host. 127 means that host's shell found no `rex-agents`. The error message went to the pane, which closed.
 
 **A worker seems stuck:** it may wait on hook trust, login, or a prompt. Select its pane and look.
 

@@ -361,3 +361,31 @@ Claude Code `2.1.325`. Run from a plain shell pane in a scratch Rex session, wit
 - One transcript existed afterwards, `~/.claude/projects/-private-tmp/9a60432c-….jsonl`, not two.
 
 Evidence: `.verification/resume-2026-11-16/`. Fixture-only: the Codex path (`SessionStart` storing the ID, `codex resume --no-daemon … -- ID TASK`), the refusal while a pane exists, and a missing record. Re-run on `worker-resume-local` (local `main` with `--group`): the same steps gave `⏺ PELICAN` in conversation `cde6d34…`, and `resume` replays `group` too (fixture-only). The suite has 99 tests.
+
+## Cross-machine workers (2026-11-29)
+
+`launch --host HOST` opens a worker on another machine's Rex server, through the `rex-agents _exec` trampoline, and `status`, `wait`, `cleanup`, and `resume` follow the worker's record there. Nothing here has run against a second machine yet. Live checks come later.
+
+Probe, local server only: `rex api call block_creator.list` documents the terminal options. `interactive` makes the shell that runs `command` read its interactive startup files, such as `~/.zshrc`. A `cwd` that does not exist starts the terminal in the home directory. Reported from host `air`, not re-run here: its non-interactive login shell's PATH lacks `~/.local/bin`.
+
+Fixture-only, with one in-memory Rex per server:
+
+- A remote launch sends `session.create` to the target with `command` `["rex-agents", "_exec", CWD, "--", ARGV...]`, `interactive: true`, and no `path_prepend`. The driver calls no `working_directory`, `shutil.which`, or `trust_claude`, and writes no `.claude.json`. A `~` cwd passes through, and the record keeps `host`.
+- `_exec` on that command execs the same argv as a local launch of the same worker, for Claude and for Codex, trust included.
+- `--tab` and a malformed host are refused before any Rex call. `--with`, `--group`, and `--new-session LABEL` place on the target, column moves and grid reflow included.
+- A name with a pane on the driver's server, on the target, or on the server its record names is refused.
+- `status` and `status --all` across servers, with one that does not answer under `unreachable`, CLI exit 1, and a failing driver server still an error.
+- `wait`, `cleanup`, `cleanup --name`, and `resume` on the recorded host, an unreachable host under `uncertain`, and resume's `--with` anchor checked on that host.
+- `_exec` exits 2 for a missing directory, a missing Claude config dir, a missing harness, and a command that is not a worker's.
+
+Process-level: the real `bin/rex-agents _exec` execs a stand-in `claude` from PATH in the resolved directory, with the task's `--` intact, and exits 2 with `rex-agents: Working directory does not exist` for a missing one.
+
+Not verified:
+
+- A launch to a real host: whether `interactive: true` finds `rex-agents`, and the host's harness login, trust, and hooks (`KEEP_NAME`, `RELAY`, permission notifications).
+- The exit code when the host's shell finds no `rex-agents` (127 by shell convention).
+- A long `wait` on a remote pane, and how a dropped connection ends it.
+- A remote Claude `resume` against the transcript on the host, and a Codex worker on a host.
+- Reason messages between a driver and a worker on different machines.
+
+The suite has 119 tests.
