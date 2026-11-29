@@ -1,10 +1,11 @@
 """Command-line entry points."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
-from .core import Error, Integration, decode
+from .core import Error, Integration, decode, trampoline
 from .install import install, installed
 
 
@@ -35,6 +36,8 @@ def parser():
                         help="Append this file's text to the worker's system prompt (Codex: developer instructions)")
     launch.add_argument("--settings", metavar="JSON", help="Claude Code settings for the worker, as a JSON object")
     launch.add_argument("--env", action="append", metavar="KEY=VALUE", help="Set a worker variable; repeatable")
+    launch.add_argument("--host", metavar="HOST",
+                        help="Run the worker on another machine's Rex server: a `rex hosts` label or an address")
     where = launch.add_mutually_exclusive_group()
     where.add_argument("--group", metavar="NAME", help="Share session NAME, with one worker grid per conversation")
     where.add_argument("--tab", action="store_true", help="Open the worker in a new tab of the driver's session")
@@ -55,6 +58,9 @@ def parser():
     hook = commands.add_parser("_hook", help=argparse.SUPPRESS)
     hook.add_argument("kind", choices=("claude-code", "codex"))
     hook.add_argument("event")
+    execute = commands.add_parser("_exec", help=argparse.SUPPRESS)
+    execute.add_argument("cwd")
+    execute.add_argument("argv", nargs="+")
     return p
 
 
@@ -67,7 +73,7 @@ def main(argv=None):
             result = app.launch(args.name, args.cwd, args.model, task(args), effort=args.effort, tab=args.tab,
                                 beside=args.beside, new_session=args.new_session, env=args.env,
                                 permission_mode=args.permission_mode, disallowed_tools=args.disallowed_tools,
-                                group=args.group, settings=args.settings,
+                                group=args.group, settings=args.settings, host=args.host,
                                 append_system_prompt=args.append_system_prompt_file
                                 and Path(args.append_system_prompt_file).read_text())
         elif args.command == "resume":
@@ -78,6 +84,8 @@ def main(argv=None):
             return int(bool(result["uncertain"]))
         elif args.command == "status":
             result = app.status(every=True) if args.all else app.status()
+            print(json.dumps(result, indent=2))
+            return int("unreachable" in result)
         elif args.command == "wait":
             result = app.wait(args.name)
         elif args.command in ("install", "uninstall"):
@@ -86,12 +94,18 @@ def main(argv=None):
             if not installed():
                 return 0
             result = app.hook(args.kind, args.event, decode(sys.stdin.read()))
+        elif args.command == "_exec":
+            # A remote worker's pane: check and trust its directory on this host, then become the worker.
+            directory, argv = trampoline(args.cwd, args.argv)
+            os.chdir(directory)
+            os.execv(argv[0], argv)
         if result is not None:
             print(json.dumps(result, indent=2))
         return 0
     except (Error, OSError, ValueError) as exc:
         print(f"rex-agents: {exc}", file=sys.stderr)
-        return 1
+        # A failed trampoline's pane stays open with this error (QUICK_EXIT_MS), and `wait` reports the status.
+        return 2 if args.command == "_exec" else 1
 
 
 if __name__ == "__main__":

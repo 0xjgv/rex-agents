@@ -1,5 +1,6 @@
 """Launch native workers into labeled Rex panes and close the ones a driver owns."""
 import contextlib
+import copy
 import fcntl
 import hashlib
 import json
@@ -20,6 +21,7 @@ HUMAN = "-"
 NAME = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}"
 ENV_KEY = r"[A-Za-z_][A-Za-z0-9_]*"
 SELECTOR = r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,255}(?:\[[A-Za-z0-9_-]+\])?"
+HOST = r"[^\s\0-][^\s\0]{0,255}"  # a Rex server for -S: a `rex hosts` label or an address
 # The model picks the native CLI that runs the worker.
 HARNESS = {"claude-": "claude", "gpt-": "codex"}
 # Hook events that mean a prompt is blocking the worker. Earlier versions registered others.
@@ -42,9 +44,11 @@ RETURN = ("You are a subagent of a rex-agents worker, and only its driver talks 
 RECORD = "REX_AGENTS_RECORD"  # the worker's record, for its SessionStart hook
 # What `resume` needs to reopen a worker's own conversation with the flags it launched with.
 RECORDED = ("cwd", "model", "effort", "tab", "beside", "new_session", "env", "permission_mode", "disallowed_tools",
-            "group", "append_system_prompt", "settings")
+            "group", "append_system_prompt", "settings", "host")
 NOT_FOUND = r'(block|session) target "[^"\n]+" not found'
 TERMINAL = "com.superlogical.terminal.shell"
+# A remote pane that fails this soon stays open with its error. A trampoline failure on host air ended 1.6 s after launch.
+QUICK_EXIT_MS = 15000
 
 
 class Error(Exception):
@@ -141,6 +145,38 @@ def trust_claude(directory, config=None):
         raise Error(f"Cannot write {path}: {exc}") from exc
 
 
+def codex_trust(directory):
+    """Codex's invocation-only trust for directory. Codex splits dotted override keys literally, so the quoted path
+    goes inside a TOML value."""
+    return ["-c", "projects={" + toml_string(str(directory)) + '={trust_level="trusted"}}']
+
+
+def trampoline(cwd, argv):
+    """A remote launch's host-local work, done on the worker's host: (directory, argv for os.execv).
+
+    argv is what launch builds, `/usr/bin/env KEY=VALUE ... claude|codex ...`, with the bare harness name."""
+    directory = working_directory(cwd)
+    at = next((i for i, a in enumerate(argv) if i and not re.match(ENV_KEY + "=", a)), 0)
+    if argv[0] != "/usr/bin/env" or argv[at] not in HARNESS.values():
+        raise Error("Invalid worker command: expected /usr/bin/env [KEY=VALUE ...] claude|codex ...")
+    kind = argv[at]
+    executable = shutil.which(kind)
+    if not executable:
+        raise Error(f"Missing executable: {kind}")
+    argv = [*argv[:at], executable, *argv[at + 1:]]
+    if kind == "claude":
+        # The worker runs on its driver's config dir, which this host may not have.
+        config = dict(a.split("=", 1) for a in argv[1:at]).get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
+        if config and not Path(config).expanduser().is_dir():
+            raise Error(f"Claude config directory does not exist on this host: {config}. "
+                        "Launch with --env CLAUDE_CONFIG_DIR=DIR naming one that does")
+        trust_claude(directory, config)
+    else:
+        at = argv.index("--no-daemon") + 1
+        argv[at:at] = codex_trust(directory)
+    return directory, argv
+
+
 def native_identity():
     """The calling agent conversation as (kind, id), or None for a human shell."""
     codex = os.environ.get("CODEX_THREAD_ID")
@@ -214,6 +250,23 @@ class Integration:
             argv += ["-S", self.server]
         return run(argv + list(args), stdin=stdin, timeout=timeout)
 
+    def on(self, host):
+        """The Integration that talks to the Rex server host; None is this one's own."""
+        if host is None:
+            return self
+        target = copy.copy(self)
+        target.server = host
+        return target
+
+    def host_of(self, me, name):
+        """The Rex server the worker's record places it on, or None for the driver's own."""
+        return (read(self.record(me, name)) or {}).get("host")
+
+    def hosts(self, me=None):
+        """None for the driver's own Rex server, then each other server the records of owner me, or all records, name."""
+        found = {(read(path) or {}).get("host") for path in self.state.glob(f"{me or '*'}/*.json")}
+        return [None, *sorted(found - {None})]
+
     def reason(self, *args, identity, stdin=None):
         engine = os.environ.get("REX_AGENTS_REASON") or str(Path.home()/".reason/bin/reason-network")
         if not os.access(engine, os.X_OK):
@@ -236,9 +289,15 @@ class Integration:
         # The other harness's children inherit the pane's Rex context, but do not own its pane.
         if (kind == "codex" and os.environ.get("CLAUDECODE")) or (kind == "claude-code" and os.environ.get("CODEX_THREAD_ID")):
             return
-        location = dict(server=self.server, session=self.session, block=self.block)
-        if not all(location.values()):
+        if not self.block:
             return
+        if not self.session:
+            # Rex 0.1.0-preview.23 and .25 give a pane REX_BLOCK but no REX_SESSION, and .25 no REX_SERVER either.
+            try:
+                self.session = next(b["session"] for b in self.panes() if b["block_id"] == self.block)
+            except (Error, StopIteration, LookupError, TypeError):
+                return
+        location = dict(server=self.server, session=self.session, block=self.block)
         if event == "SessionStart":
             # A native subagent shares its parent's session and pane; only its blocking prompts matter.
             if payload.get("agent_id"):
@@ -291,8 +350,9 @@ class Integration:
                     stdin=f"{worker[1]} is waiting in its Rex pane: {detail}")
 
     def where(self, identity, *, required=True):
-        """Fill the driver's pane from its SessionStart locator when the shell lacks Rex context."""
-        if self.session and self.block:
+        """Fill the driver's pane from its SessionStart locator when the shell lacks Rex context. The block is enough:
+        callers find its session in the block listing, and current Rex sets no REX_SESSION."""
+        if self.block:
             return
         location = read(self.locator(identity), None) if identity else None
         if not location:
@@ -445,11 +505,19 @@ class Integration:
 
     def launch(self, name, cwd, model, task=None, effort=None, tab=False, beside=None, new_session=False,
                env=None, permission_mode=None, disallowed_tools=None, group=None, append_system_prompt=None,
-               settings=None, resume=None):
-        """Open a worker; with resume, the native conversation ID its record holds, reopen that conversation."""
+               settings=None, host=None, resume=None):
+        """Open a worker, on the Rex server host if given; with resume, the native conversation ID its record holds,
+        reopen that conversation."""
         given = locals()
         if not re.fullmatch(NAME, name):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
+        if host is not None:
+            if not re.fullmatch(HOST, host):
+                raise Error("Invalid --host: expected a `rex hosts` label or a Rex server address")
+            if tab:
+                raise Error("--tab opens a tab in your own session; with --host, use --new-session, --group, or --with")
+            if not (new_session or group or beside):
+                new_session = True  # a session of its own on that host, named after it
         # Bare --new-session names the session after the worker; a label lets several workers share one.
         session_label = name if new_session is True else new_session
         if group is not None:
@@ -487,11 +555,15 @@ class Integration:
         config = next((value for key, _, value in env if key == "CLAUDE_CONFIG_DIR"), None)
         if kind == "claude" and not config and (config := os.environ.get("CLAUDE_CONFIG_DIR")):
             env.append(("CLAUDE_CONFIG_DIR", "=", config))
-        directory = working_directory(cwd)
-        # The pane runs the login shell's environment, which may lack the caller's PATH.
-        executable = shutil.which(kind)
-        if not executable:
-            raise Error(f"Missing executable: {kind}")
+        if host is None:
+            directory = working_directory(cwd)
+            # The pane runs the login shell's environment, which may lack the caller's PATH.
+            executable = shutil.which(kind)
+            if not executable:
+                raise Error(f"Missing executable: {kind}")
+        else:
+            # The worker's host expands and checks the directory, trusts it, and finds the harness: see trampoline().
+            directory, executable = (cwd if cwd.startswith("~") else Path(cwd).absolute()), kind
         identity = native_identity()
         me = owner(identity)
         if group is not None and not identity:
@@ -499,6 +571,7 @@ class Integration:
         relative = not (new_session or beside or group)
         self.where(identity, required=relative)
         own = self.own(identity)
+        target = self.on(host)
         # Claude takes a conversation ID up front; Codex reports its own to the SessionStart hook.
         native_id = resume or (str(uuid.uuid4()) if kind == "claude" else None)
         if kind == "claude":
@@ -506,8 +579,8 @@ class Integration:
         else:
             argv = [executable, *(["resume"] if resume else []), "--no-daemon"]
         if kind == "codex":
-            # Codex splits dotted override keys literally; put the quoted path inside a TOML value.
-            argv += ["-c", "projects={" + toml_string(str(directory)) + '={trust_level="trusted"}}']
+            if host is None:  # elsewhere the trampoline adds it, for the directory it resolves there
+                argv += codex_trust(directory)
         else:
             # A worker that prompts for permissions holds a bypass-mode driver's SendMessage until it accepts them,
             # so the caller's --settings cannot turn that off.
@@ -539,34 +612,39 @@ class Integration:
         label = f"{PREFIX}{me}:{name}" + (":group" if group else "")
         with self.lock():
             blocks = self.panes()
+            there = blocks if host is None else target.panes()
             driver = next((b for b in blocks if b["block_id"] == self.block), None)
             if relative and driver is None:
                 raise Error(f"Driver pane {self.block} not found in Rex")
             if any((parent := parse(b.get("label"))) and parent[0] != HUMAN for b in blocks if b["block_id"] in own):
                 raise Error("Owned workers cannot launch nested workers")
-            if any((worker := parse(b.get("label"))) and worker[1] == name for b in blocks):
+            # The record is keyed by name, so a name lives on one server: the driver's, the target, or its last one.
+            named = blocks if host is None else blocks + there
+            if (last := self.host_of(me, name)) not in (None, host):
+                named = named + self.on(last).panes()
+            if any((worker := parse(b.get("label"))) and worker[1] == name for b in named):
                 raise Error(f"Worker {name} already has a Rex pane; close it before relaunching")
             # The worker opens beside the driver, or beside one of the driver's own workers.
             anchor = driver
             if beside:
-                anchor = next((b for b in blocks if parse(b.get("label")) == (me, beside)), None)
+                anchor = next((b for b in there if parse(b.get("label")) == (me, beside)), None)
                 if anchor is None:
                     raise Error(f"No worker {beside} of yours to open beside")
             session = anchor["session"] if anchor else None
             if new_session or group:
-                taken = set() if group else {b["session"] for b in blocks if (parse(b.get("label")) or (None,))[0] != me}
-                matches = [s["session_id"] for s in decode(self.rex("ls", "--json")).get("sessions", [])
+                taken = set() if group else {b["session"] for b in there if (parse(b.get("label")) or (None,))[0] != me}
+                matches = [s["session_id"] for s in decode(target.rex("ls", "--json")).get("sessions", [])
                            if s.get("label") == session_label and s["session_id"] not in taken]
                 if group and len(matches) > 1:
                     raise Error(f"Multiple Rex sessions named {group}; choose a unique group name")
                 session = next(iter(matches), None)
             if group:
                 # Only split a tab occupied entirely by this conversation's workers.
-                members = [b for b in blocks if b["session"] == session]
+                members = [b for b in there if b["session"] == session]
                 other_windows = {b["window_id"] for b in members if (parse(b.get("label")) or (None,))[0] != me
                                  or b["block_id"] in own}
                 anchor = next((b for b in members if b["window_id"] not in other_windows), None)
-            if kind == "claude":
+            if kind == "claude" and host is None:
                 trust_claude(directory, config)
             if not resume:
                 # Written before the pane opens, so a Codex worker's SessionStart hook finds it. Relaunching overwrites it.
@@ -574,9 +652,17 @@ class Integration:
                 atomic(self.record(me, name), dict(
                     flags, kind=kind, id=native_id, cwd=str(directory), env=["".join(e) for e in env],
                     launched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
-            # The caller's PATH goes first, as `rex split` sends it.
-            options = dict(command=argv, cwd=str(directory),
-                           path_prepend=[p for p in os.environ.get("PATH", "").split(os.pathsep) if p])
+            if host is None:
+                # The caller's PATH goes first, as `rex split` sends it.
+                options = dict(command=argv, cwd=str(directory),
+                               path_prepend=[p for p in os.environ.get("PATH", "").split(os.pathsep) if p])
+            else:
+                # The target's interactive shell finds rex-agents on the PATH its ~/.zshrc sets, as its terminals do.
+                # Rex starts a missing cwd in home, so the trampoline checks it before it execs argv. Rex keeps a pane
+                # open only after a failure under 250 ms; an interactive shell outlasts that, so a trampoline's error
+                # would vanish with its pane before `wait` attaches.
+                options = dict(command=["rex-agents", "_exec", str(directory), "--", *argv], cwd=str(directory),
+                               interactive=True, exit=dict(quick_exit_threshold_ms=QUICK_EXIT_MS))
             layout = {"block": dict(flavor=TERMINAL, label=label, options=options)}
             if (new_session or group) and not session:
                 # A Rex session named after the worker or the label. Rex attaches no client to it, so focus stays put.
@@ -589,17 +675,17 @@ class Integration:
             else:
                 # `rex split` takes only a pane as anchor; the API also takes a split, which a full column needs.
                 method = "session.new_split"
-                mine = [b for b in blocks if (w := parse(b.get("label"))) and w[0] == me and b["block_id"] not in own
+                mine = [b for b in there if (w := parse(b.get("label"))) and w[0] == me and b["block_id"] not in own
                         and b["block_id"] != anchor["block_id"] and b["session"] == session
                         and b.get("window_id") == anchor.get("window_id")]
                 if group:
                     anchor_id, direction, ratio, moved, widen = anchor["block_id"], "horizontal", 0.5, None, False
                 else:
-                    anchor_id, direction, ratio, moved, widen = self.place(anchor, mine, grid=bool(beside))
+                    anchor_id, direction, ratio, moved, widen = target.place(anchor, mine, grid=bool(beside))
                 request = dict(session_id=anchor["session"], anchor_id=anchor_id, direction=direction, side="after",
                                ratio=ratio, focus=False, layout=layout)
             try:
-                result = decode(self.rex("api", "call", method, "-", stdin=json.dumps(request)))
+                result = decode(target.rex("api", "call", method, "-", stdin=json.dumps(request)))
                 if method == "session.create":
                     session, result = result["session_id"], result["initial_windows"][0]
             except (Error, LookupError, TypeError) as exc:
@@ -615,15 +701,16 @@ class Integration:
                                                               after_block_id=new, ratio=0.5)))
                 try:
                     for method, request in steps:
-                        self.rex("api", "call", method, "-", stdin=json.dumps(dict(request, session_id=anchor["session"])))
+                        target.rex("api", "call", method, "-", stdin=json.dumps(dict(request, session_id=anchor["session"])))
                 except Error as exc:
                     raise Error(f"{name} launched, but Rex did not finish balancing the columns: {exc}") from exc
             if group and anchor:
                 try:
-                    self.reflow_group(session, anchor["window_id"], me)
+                    target.reflow_group(session, anchor["window_id"], me)
                 except Error as exc:
                     raise Error(f"{name} launched, but Rex did not finish arranging the grid: {exc}") from exc
-            return dict(result, session_id=session, name=name, label=label, registration="pending")
+            return dict(result, session_id=session, name=name, label=label, registration="pending",
+                        **({"host": host} if host else {}))
 
     def resume(self, name, task=None):
         """Reopen an ended worker's own conversation, in the same place and with the same flags."""
@@ -635,26 +722,44 @@ class Integration:
             names = sorted(p.stem for p in (self.state/me).glob("*.json"))
             raise Error(f"No record for worker {name} at {path}; yours: {', '.join(names) or 'none'}")
         if not data.get("id"):
+            if data.get("host"):
+                raise Error(f"Worker {name} ran on {data['host']}, whose SessionStart hook cannot write its conversation "
+                            f"ID to {path} on this machine; launch it again instead")
             raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
         flags = {k: data.get(k) for k in RECORDED}
-        # A --with anchor that has ended falls back to the default placement.
-        if flags["beside"] and not any(w["name"] == flags["beside"] for w in self.status()["workers"]):
+        # A --with anchor that has ended, or that runs on another server now, falls back to the default placement.
+        if flags["beside"] and not any(w["name"] == flags["beside"] and w.get("host") == flags["host"]
+                                       for w in self.status()["workers"]):
             flags["beside"] = None
         return self.launch(name, task=task, resume=data["id"], **flags)
 
     def status(self, every=False):
-        """The caller's live workers, oldest first. A worker with no row has no pane: it ended or was closed.
+        """The caller's live workers on the driver's Rex server, then on each server its records name, oldest first on
+        each. A worker with no row has no pane: it ended or was closed. Other servers that do not answer are listed
+        under unreachable.
 
-        With every, all live workers in every session, whoever launched them, each with its owner."""
-        if every:
-            return dict(workers=[dict(name=w[1], owner=w[0], session=b["session"], block=b["block_id"])
-                                 for b in self.panes() if (w := parse(b.get("label")))])
-        identity = native_identity()
-        with contextlib.suppress(Error):
-            self.where(identity)
-        me = owner(identity)
-        return dict(workers=[dict(name=w[1], session=b["session"], block=b["block_id"])
-                             for b in self.panes() if (w := parse(b.get("label"))) and w[0] == me])
+        With every, all live workers in every session, whoever launched them, each with its owner, on the servers any
+        record names."""
+        me = None
+        if not every:
+            identity = native_identity()
+            with contextlib.suppress(Error):
+                self.where(identity)
+            me = owner(identity)
+        workers, unreachable = [], []
+        for host in self.hosts(me):
+            try:
+                panes = self.on(host).panes()
+            except Error as exc:
+                if host is None:
+                    raise
+                unreachable.append(dict(host=host, error=str(exc)))
+                continue
+            for b in panes:
+                if (w := parse(b.get("label"))) and (every or w[0] == me):
+                    row = dict(name=w[1], **({"owner": w[0]} if every else {}), session=b["session"], block=b["block_id"])
+                    workers.append(dict(row, host=host) if host else row)
+        return dict(workers=workers, **({"unreachable": unreachable} if unreachable else {}))
 
     def wait(self, name):
         """Block until the caller's worker ends, then say how. Rex streams the end, so nothing polls."""
@@ -662,13 +767,15 @@ class Integration:
         with contextlib.suppress(Error):
             self.where(identity)
         me = owner(identity)
-        original = next((b for b in self.panes() if parse(b.get("label")) == (me, name)), None)
+        host = self.host_of(me, name)
+        target = self.on(host)
+        original = next((b for b in target.panes() if parse(b.get("label")) == (me, name)), None)
         gone = dict(name=name, gone=True)
         if not original:
             return gone
-        pane = dict(name=name, session=original["session"], block=original["block_id"])
+        pane = dict(name=name, session=original["session"], block=original["block_id"], **({"host": host} if host else {}))
         try:
-            ended = self.rex("wait", pane["block"], "-s", pane["session"], "--json", timeout=None)
+            ended = target.rex("wait", pane["block"], "-s", pane["session"], "--json", timeout=None)
         except CommandError as exc:
             # Rex exits with the program's own status. Only its JSON payload proves the pane ended.
             if not (ended := exc.stdout).strip():
@@ -678,13 +785,15 @@ class Integration:
         if original.get("label", "").endswith(":group"):
             with self.lock():
                 try:
-                    self.reflow_group(pane["session"], original["window_id"], me)
+                    target.reflow_group(pane["session"], original["window_id"], me)
                 except CommandError as exc:
                     if not re.search(NOT_FOUND, str(exc)):
                         raise
         return dict(pane, ended=decode(ended))
 
     def cleanup(self, name=None):
+        """Close the caller's workers, or the one named, on the driver's Rex server and on each server its records
+        name; with a name, only on the server that worker's record names."""
         identity = native_identity()
         if not identity:
             raise Error("No native agent identity. Run cleanup from the driver conversation.")
@@ -694,54 +803,62 @@ class Integration:
         own = self.own(identity)
         result = dict(closed=[], gone=[], uncertain=[])
         with self.lock():
+            for host in [self.host_of(me, name)] if name else self.hosts(me):
+                for key, items in self.on(host).sweep(me, name, own).items():
+                    result[key] += [dict(item, host=host) if host else item for item in items]
+        return result
+
+    def sweep(self, me, name, own):
+        """Close owner me's panes, or the one named, on this Integration's Rex server, never one of own."""
+        result = dict(closed=[], gone=[], uncertain=[])
+        try:
+            rows = self.panes()
+            owned = [(b, w) for b in rows if (w := parse(b.get("label"))) and w[0] == me and name in (None, w[1])]
+        except Error as exc:
+            result["uncertain"].append(dict(error=f"Rex panes unavailable: {exc}"))
+            return result
+        if name and not owned:
+            result["gone"].append(dict(name=name))
+            # A worker that ended on its own left its --new-session session behind, empty. Killing it loses nothing.
+            with contextlib.suppress(Error):
+                held = {b["session"] for b in rows}
+                for session in decode(self.rex("ls", "--json")).get("sessions", []):
+                    if session.get("label") == name and session["session_id"] not in held:
+                        self.rex("session", "kill", session["session_id"])
+            return result
+        for pane, worker in owned:
+            item = dict(name=worker[1], session=pane["session"], block=pane["block_id"])
+            if pane["block_id"] in own:
+                result["uncertain"].append(dict(item, error="Refusing to close the driver's own pane"))
+                continue
             try:
-                rows = self.panes()
-                owned = [(b, w) for b in rows if (w := parse(b.get("label"))) and w[0] == me and name in (None, w[1])]
+                self.rex("block", "close", "-s", pane["session"], pane["block_id"])
+                result["closed"].append(item)
+            except CommandError as exc:
+                gone = re.search(NOT_FOUND, str(exc))
+                result["gone" if gone else "uncertain"].append(item if gone else dict(item, error=str(exc)))
             except Error as exc:
-                result["uncertain"].append(dict(error=f"Rex panes unavailable: {exc}"))
-                return result
-            if name and not owned:
-                result["gone"].append(dict(name=name))
-                # A worker that ended on its own left its --new-session session behind, empty. Killing it loses nothing.
-                with contextlib.suppress(Error):
-                    held = {b["session"] for b in rows}
-                    for session in decode(self.rex("ls", "--json")).get("sessions", []):
-                        if session.get("label") == name and session["session_id"] not in held:
-                            self.rex("session", "kill", session["session_id"])
-                return result
-            for pane, worker in owned:
-                item = dict(name=worker[1], session=pane["session"], block=pane["block_id"])
-                if pane["block_id"] in own:
-                    result["uncertain"].append(dict(item, error="Refusing to close the driver's own pane"))
-                    continue
+                result["uncertain"].append(dict(item, error=str(exc)))
+        # A close request alone does not prove the pane went away.
+        try:
+            rows, error = self.panes(), "Pane still present after close"
+        except Error as exc:
+            rows, error = None, f"Pane absence unconfirmed: {exc}"
+        for item in list(result["closed"]):
+            if rows is None or item["block"] in {b["block_id"] for b in rows}:
+                result["closed"].remove(item)
+                result["uncertain"].append(dict(item, error=error))
+        if rows is not None:
+            changed = {(b["session"], b["window_id"]) for b, _ in owned}
+            for session, window in changed:
                 try:
-                    self.rex("block", "close", "-s", pane["session"], pane["block_id"])
-                    result["closed"].append(item)
-                except CommandError as exc:
-                    gone = re.search(NOT_FOUND, str(exc))
-                    result["gone" if gone else "uncertain"].append(item if gone else dict(item, error=str(exc)))
+                    self.reflow_group(session, window, me)
                 except Error as exc:
-                    result["uncertain"].append(dict(item, error=str(exc)))
-            # A close request alone does not prove the pane went away.
-            try:
-                rows, error = self.panes(), "Pane still present after close"
-            except Error as exc:
-                rows, error = None, f"Pane absence unconfirmed: {exc}"
-            for item in list(result["closed"]):
-                if rows is None or item["block"] in {b["block_id"] for b in rows}:
-                    result["closed"].remove(item)
-                    result["uncertain"].append(dict(item, error=error))
-            if rows is not None:
-                changed = {(b["session"], b["window_id"]) for b, _ in owned}
-                for session, window in changed:
-                    try:
-                        self.reflow_group(session, window, me)
-                    except Error as exc:
-                        result["uncertain"].append(dict(session=session, error=f"Grid reflow failed: {exc}"))
-            # A session outlives its last pane; close the ones this cleanup emptied.
-            emptied = set() if rows is None else {i["session"] for i in result["closed"] + result["gone"]} - {
-                b["session"] for b in rows}
-            for session in emptied:
-                with contextlib.suppress(Error):
-                    self.rex("session", "kill", session)
+                    result["uncertain"].append(dict(session=session, error=f"Grid reflow failed: {exc}"))
+        # A session outlives its last pane; close the ones this cleanup emptied.
+        emptied = set() if rows is None else {i["session"] for i in result["closed"] + result["gone"]} - {
+            b["session"] for b in rows}
+        for session in emptied:
+            with contextlib.suppress(Error):
+                self.rex("session", "kill", session)
         return result

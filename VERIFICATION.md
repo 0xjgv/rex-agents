@@ -361,3 +361,41 @@ Claude Code `2.1.325`. Run from a plain shell pane in a scratch Rex session, wit
 - One transcript existed afterwards, `~/.claude/projects/-private-tmp/9a60432c-….jsonl`, not two.
 
 Evidence: `.verification/resume-2026-11-16/`. Fixture-only: the Codex path (`SessionStart` storing the ID, `codex resume --no-daemon … -- ID TASK`), the refusal while a pane exists, and a missing record. Re-run on `worker-resume-local` (local `main` with `--group`): the same steps gave `⏺ PELICAN` in conversation `cde6d34…`, and `resume` replays `group` too (fixture-only). The suite has 99 tests.
+
+## Cross-machine workers (2026-11-29)
+
+`launch --host HOST` opens a worker on another machine's Rex server, through the `rex-agents _exec` trampoline, and `status`, `wait`, `cleanup`, and `resume` follow the worker's record there.
+
+Probe, local server only: `rex api call block_creator.list` documents the terminal options. `interactive` makes the shell that runs `command` read its interactive startup files, such as `~/.zshrc`. A `cwd` that does not exist starts the terminal in the home directory. Reported from host `air`, not re-run here: its non-interactive login shell's PATH lacks `~/.local/bin`.
+
+Fixture-only, with one in-memory Rex per server:
+
+- A remote launch sends `session.create` to the target with `command` `["rex-agents", "_exec", CWD, "--", ARGV...]`, `interactive: true`, and no `path_prepend`. The driver calls no `working_directory`, `shutil.which`, or `trust_claude`, and writes no `.claude.json`. A `~` cwd passes through, and the record keeps `host`.
+- `_exec` on that command execs the same argv as a local launch of the same worker, for Claude and for Codex, trust included.
+- `--tab` and a malformed host are refused before any Rex call. `--with`, `--group`, and `--new-session LABEL` place on the target, column moves and grid reflow included.
+- A name with a pane on the driver's server, on the target, or on the server its record names is refused.
+- `status` and `status --all` across servers, with one that does not answer under `unreachable`, CLI exit 1, and a failing driver server still an error.
+- `wait`, `cleanup`, `cleanup --name`, and `resume` on the recorded host, an unreachable host under `uncertain`, and resume's `--with` anchor checked on that host.
+- `_exec` exits 2 for a missing directory, a missing Claude config dir, a missing harness, and a command that is not a worker's.
+
+Process-level: the real `bin/rex-agents _exec` execs a stand-in `claude` from PATH in the resolved directory, with the task's `--` intact, and exits 2 with `rex-agents: Working directory does not exist` for a missing one.
+
+Live, driver on this MacBook (Rex 0.1.0-preview.23, Claude Code 2.1.332), the branch checked out on `mini` (Rex preview.25) and `air` for the run, worker names `xh-*`:
+
+- `launch --host mini --cwd '~/Code/rex-agents' --model claude-haiku-5-5` opened Haiku 5.5 on the driver's work login (`CLAUDE_CONFIG_DIR=~/.claude-work`, which mini has), with no trust prompt. It answered `XHOST-OK /Users/juan/Code/rex-agents 0xjgv-mini.local`. `status` listed it with `host: mini`.
+- `wait` from the driver returned `{"host": "mini", "ended": {"exit_code": 0}}` after the worker ran `/exit`. `resume --name xh-claude` reopened it in its emptied mini session on its own conversation: `RESUMED XHOST-OK …`.
+- A Codex worker (`gpt-6-luna`) on mini answered `CODEX-OK /Users/juan/Code/rex-agents 0xjgv-mini.local`.
+- `--cwd /nonexistent/dir` on mini: `wait` gave `exit_code` 2 and the pane showed `rex-agents: Working directory does not exist: /nonexistent/dir`.
+- On `air`, which has no `~/.claude-work`, the default launch failed with `rex-agents: Claude config directory does not exist on this host`. Before the quick-exit threshold, the pane closed first and `wait` said `gone`. With `quick_exit_threshold_ms` 15000, `wait` gave `exit_code` 2 and the pane kept the error; launch to exit took 1.6 s. With `--env CLAUDE_CONFIG_DIR=/Users/juan/.claude`, Claude started in `~/Code/rex-agents` on air and stopped at Claude Code's first-run theme picker: air's Claude Code was never set up.
+- Air's interactive shell found `rex-agents` and `claude`; its non-interactive login PATH lacks `~/.local/bin`.
+- The worker's pane on mini carried `REX_BLOCK` only, no `REX_SESSION` or `REX_SERVER`, so its hooks returned early. With the hook fix, the remote worker's `AskUserQuestion` was denied with `RELAY` and mini wrote its locator.
+- On this Mac, `launch` beside the driver from a Claude driver with `REX_BLOCK` but no `REX_SESSION` and no locator: main refused with `No Rex pane known for this conversation; pass --session and --block`; the branch split the driver's pane and `cleanup` closed the worker.
+- `cleanup` with no name closed five workers on two hosts (`closed`, none `uncertain`) and left no `xh-*` session on either. A local `--new-session` launch from the branch answered `LOCAL-OK` and cleaned up.
+
+Not verified:
+
+- The exit code when the host's shell finds no `rex-agents` (127 by shell convention).
+- How a dropped connection ends a long remote `wait`.
+- Reason messages between a driver and a worker on different machines, and permission-prompt notifications from a remote worker.
+
+The suite has 121 tests.

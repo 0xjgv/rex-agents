@@ -1,5 +1,7 @@
+import collections
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -41,23 +43,39 @@ def prune(node, block):
     return {"split": dict(split, before=before, after=after)} if before and after else before or after
 
 
-class Fake(Integration):
-    """In-memory Rex: sessions hold blocks with sortable IDs, labels, and windows; each session's w1 has a layout."""
+class Server:
+    """One in-memory Rex server."""
 
-    def __init__(self, cache, **kw):
-        super().__init__(cache=cache, **kw)
-        self.sessions, self.layouts, self.calls, self.requests, self.close, self.n = {}, {}, [], [], {}, 0
-        self.split_error, self.split_creates, self.down, self.focused = None, True, False, None
-        self.edits = []  # session.move_block and session.resize_pane requests
+    def __init__(self):
+        self.sessions, self.layouts = {}, {}
         self.ghosts = []  # sessions `ls` reports that close before their block listing
         self.tabs = {}  # window ID -> (session, layout) for windows past w1
         self.names = {}  # session -> label, for sessions a launch created
+
+
+class Fake(Integration):
+    """In-memory Rex: each server's sessions hold blocks with sortable IDs, labels, and windows; each session's w1 has
+    a layout. The state of the server named by `server` shows through; `on(host)` copies share every server's."""
+
+    def __init__(self, cache, **kw):
+        super().__init__(cache=cache, **kw)
+        self.servers = collections.defaultdict(Server)
+        self.ids = itertools.count(1)  # block IDs are unique across servers, as UUIDv7s are
+        self.calls, self.requests, self.close = [], [], {}
+        self.split_error, self.split_creates, self.down, self.focused = None, True, False, None
+        self.offline = set()  # servers that do not answer
+        self.edits = []  # session.move_block and session.resize_pane requests
         self.ends = {}  # block -> (exit status, stdout) of `rex wait --json` once the pane ends
         self.waited = 0  # the local time limit the last wait ran under
 
+    sessions = property(lambda self: self.servers[self.server].sessions)
+    layouts = property(lambda self: self.servers[self.server].layouts)
+    ghosts = property(lambda self: self.servers[self.server].ghosts)
+    tabs = property(lambda self: self.servers[self.server].tabs)
+    names = property(lambda self: self.servers[self.server].names)
+
     def add(self, session, label="shell", window="w1"):
-        self.n += 1
-        block = f"block:{self.n:04d}"
+        block = f"block:{next(self.ids):04d}"
         self.sessions.setdefault(session, []).append(dict(block_id=block, label=label, window_id=window))
         return block
 
@@ -106,7 +124,7 @@ class Fake(Integration):
 
     def rex(self, *args, stdin=None, timeout=12):
         self.calls.append(args)
-        if self.down:
+        if self.down or self.server in self.offline:
             raise Error("rex: timed out")
         if args == ("ls", "--json"):
             return json.dumps({"sessions": [{"session_id": s, "label": self.names.get(s, s)}
@@ -126,7 +144,7 @@ class Fake(Integration):
             session, window = request["session_id"], f"w{len(self.tabs) + 2}"
             block = self.add(session, request["layout"]["block"]["label"], window=window)
             self.tabs[window] = (session, {"block_id": block})
-            return json.dumps({"window_id": window, "block_ids": [block], "revision": self.n})
+            return json.dumps({"window_id": window, "block_ids": [block], "revision": 0})
         if args[:2] == ("session", "kill"):
             del self.sessions[args[2]]
             return ""
@@ -138,7 +156,7 @@ class Fake(Integration):
             block = self.add(session, request["initial_windows"][0]["layout"]["block"]["label"])
             self.layouts[session] = {"block_id": block}
             return json.dumps({"session_id": session,
-                               "initial_windows": [{"window_id": "w1", "block_ids": [block], "revision": self.n}]})
+                               "initial_windows": [{"window_id": "w1", "block_ids": [block], "revision": 0}]})
         if args[0] == "wait":
             self.waited = timeout
             if args[1] not in self.ends:
@@ -169,7 +187,7 @@ class Fake(Integration):
             if self.split_error:
                 raise self.split_error
             return json.dumps({"anchor_id": request["anchor_id"], "block_ids": [block],
-                               "split_ids": [split["split_id"]], "revision": self.n})
+                               "split_ids": [split["split_id"]], "revision": 0})
         if args == ("api", "call", "session.move_block", "-"):
             request = json.loads(stdin)
             self.edits.append(("move", request))
@@ -180,12 +198,12 @@ class Fake(Integration):
                 before, after = (moved, old) if request.get("side", "after") == "before" else (old, moved)
                 return {"split": dict(split, before=before, after=after)}
             self.edit(session, block, lambda layout: self.graft(prune(layout, block), request["anchor_block_id"], wrap))
-            return json.dumps({"created_split_id": split["split_id"], "revision": self.n})
+            return json.dumps({"created_split_id": split["split_id"], "revision": 0})
         if args == ("api", "call", "session.resize_pane", "-"):
             request = json.loads(stdin)
             self.edits.append(("resize", request))
             self.edit(request["session_id"], request["before_block_id"], lambda layout: self.resize(layout, request))
-            return json.dumps({"revision": self.n})
+            return json.dumps({"revision": 0})
         if args[:2] == ("block", "close"):
             session, block = args[3], args[4]
             mode = self.close.get(block)
@@ -233,8 +251,8 @@ class Base(unittest.TestCase):
         return self.app.launch(name, str(self.cwd), model, **kw)
 
     def block(self, request):
-        """The new pane in a session.new_split request."""
-        return request["layout"]["block"]
+        """The new pane in a session.new_split, session.new_window, or session.create request."""
+        return (request.get("layout") or request["initial_windows"][0]["layout"])["block"]
 
     def argv(self, request):
         """The worker's argv without the record path that every launch passes its hook."""
@@ -245,6 +263,14 @@ class Base(unittest.TestCase):
     def placed(self):
         request = self.app.splits()[-1]
         return request["anchor_id"], request["direction"], request["ratio"]
+
+    def exec(self, cwd, *argv):
+        """Exit status, (path, argv) given to os.execv or None, directory given to os.chdir or None, and stderr."""
+        with mock.patch.object(cli.os, "execv") as execv, mock.patch.object(cli.os, "chdir") as chdir, \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            code = cli.main(["_exec", str(cwd), "--", *argv])
+        return (code, execv.call_args and execv.call_args.args, chdir.call_args and chdir.call_args.args[0],
+                err.getvalue())
 
 
 class LaunchTests(Base):
@@ -264,6 +290,13 @@ class LaunchTests(Base):
         self.assertEqual((request["session_id"], request["focus"], request["side"]), ("session:a", False, "after"))
         self.assertEqual(result["session_id"], "session:a")
         self.assertEqual(result["registration"], "pending")
+
+    def test_launch_beside_the_driver_needs_only_its_block(self):
+        # Current Rex sets REX_BLOCK but no REX_SESSION, and this driver's hook has written no locator yet.
+        self.agent()
+        self.app.session = None
+        self.launch("w1")
+        self.assertEqual(self.placed(), (self.driver, "horizontal", 2 / 3))
 
     def test_gpt_model_runs_codex(self):
         self.agent()
@@ -765,7 +798,7 @@ class LaunchTests(Base):
     def test_locator_supplies_pane_for_codex_shell(self):
         self.agent("codex", "cx")
         app = Fake(self.tmp/"cache")
-        app.sessions, app.layouts, app.n = self.app.sessions, self.app.layouts, self.app.n
+        app.servers, app.ids = self.app.servers, self.app.ids
         core.atomic(app.locator(("codex", "cx")), dict(server="unix:s", session="session:a", block=self.driver))
         app.launch("w1", str(self.cwd), "claude-opus-5-5")
         self.assertEqual([(r["session_id"], r["anchor_id"]) for r in app.splits()], [("session:a", self.driver)])
@@ -1106,7 +1139,7 @@ class StatusTests(Base):
         self.assertEqual(self.app.status(), mine)
 
     def test_all_skips_a_session_that_closes_mid_read(self):
-        self.app.ghosts = ["session:gone"]
+        self.app.ghosts.append("session:gone")
         b = self.app.add("session:b", "rex-agents:feedfacefeedface:x")
         self.assertEqual(self.app.status(every=True),
                          dict(workers=[dict(name="x", owner="feedfacefeedface", session="session:b", block=b)]))
@@ -1269,6 +1302,242 @@ class ResumeTests(Base):
         self.assertEqual(self.argv(self.app.splits()[-1])[-2:], ["--", "hi"])
 
 
+class ExecTests(Base):
+    """`_exec` runs in a remote worker's pane, on the worker's host."""
+
+    def test_claude_trusts_the_directory_in_the_named_config_dir_then_execs(self):
+        work, config = self.home/"work", self.tmp/"cfg"
+        work.mkdir()
+        config.mkdir()
+        argv = ["/usr/bin/env", "R=/r", f"CLAUDE_CONFIG_DIR={config}", "claude", "--name", "w", "--", "a -- b"]
+        code, execv, chdir, err = self.exec("~/work", *argv)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(chdir, work.resolve())
+        self.assertEqual(execv, ("/usr/bin/env", [*argv[:3], "/bin/agent", *argv[4:]]))
+        self.assertEqual(json.loads((config/".claude.json").read_text()),
+                         {"projects": {str(work.resolve()): {"hasTrustDialogAccepted": True}}})
+        self.assertFalse((self.home/".claude.json").exists())
+
+    def test_codex_gets_the_trust_a_local_launch_passes(self):
+        argv = ["/usr/bin/env", "R=/r", "codex", "resume", "--no-daemon", "-m", "gpt-6.1-sol", "--", "cx-1", "go"]
+        code, execv, chdir, err = self.exec(self.cwd, *argv)
+        self.assertEqual((code, err, chdir), (0, "", self.cwd.resolve()))
+        self.assertEqual(execv, ("/usr/bin/env", [
+            "/usr/bin/env", "R=/r", "/bin/agent", "resume", "--no-daemon", "-c",
+            f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}', *argv[5:]]))
+
+    def test_failures_exit_2_without_exec(self):
+        config, found = self.tmp/"no-cfg", str(self.tmp)
+        claude = ["/usr/bin/env", "claude", "--name", "w"]
+        named = [claude[0], f"CLAUDE_CONFIG_DIR={config}", *claude[1:]]  # the worker's own value wins
+        for cwd, argv, environ, which, error in (
+                (self.tmp/"missing", claude, found, "/bin/agent", "Working directory does not exist"),
+                (self.cwd, claude, str(config), "/bin/agent", f"{config}. Launch with --env CLAUDE_CONFIG_DIR="),
+                (self.cwd, named, found, "/bin/agent", f"{config}. Launch with --env CLAUDE_CONFIG_DIR="),
+                (self.cwd, claude, found, None, "Missing executable: claude"),
+                (self.cwd, ["/usr/bin/env", "sh", "-c", "id"], found, "/bin/agent", "Invalid worker command")):
+            os.environ["CLAUDE_CONFIG_DIR"] = environ
+            with self.subTest(error=error), mock.patch.object(core.shutil, "which", return_value=which):
+                code, execv, chdir, err = self.exec(cwd, *argv)
+                self.assertEqual((code, execv, chdir), (2, None, None))
+                self.assertTrue(err.startswith("rex-agents: "), err)
+                self.assertIn(error, err)
+        self.assertFalse(config.exists())
+        self.assertFalse((self.tmp/".claude.json").exists())
+
+
+class HostTests(Base):
+    """Workers on another machine's Rex server, "mini"; the driver's own is "unix:s"."""
+
+    def test_launch_opens_the_trampoline_on_the_target_and_nothing_on_the_driver(self):
+        self.agent()
+        config = self.tmp/"claude-work"
+        os.environ.update(PATH="/caller/bin", CLAUDE_CONFIG_DIR=str(config))
+        with mock.patch.object(core.shutil, "which", return_value=None):  # the driver needs no harness
+            result = self.app.launch("w1", "~/code/x", "claude-opus-5-5", task="t", effort="high", host="mini")
+        request = self.app.requests[-1]
+        self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
+        self.assertEqual((request["label"], request["initial_windows"][0]["window_label"]), ("w1", "w1"))
+        self.assertEqual(self.block(request)["options"], dict(command=[
+            "rex-agents", "_exec", "~/code/x", "--", "/usr/bin/env", f"{core.RECORD}={self.app.record(ME, 'w1')}",
+            f"CLAUDE_CONFIG_DIR={config}", "claude", "--name", "w1", "--session-id", SID, "--settings",
+            '{"crossSessionInbound":"accept"}', "--model", "claude-opus-5-5", "--effort", "high", "--", "t"],
+            cwd="~/code/x", interactive=True, exit=dict(quick_exit_threshold_ms=core.QUICK_EXIT_MS)))
+        self.assertEqual((result["host"], self.app.servers["mini"].names[result["session_id"]]), ("mini", "w1"))
+        self.assertEqual(list(self.app.sessions), ["session:a"])
+        self.assertFalse(config.exists())
+        self.assertFalse((self.home/".claude.json").exists())
+        record = core.read(self.app.record(ME, "w1"))
+        self.assertEqual((record["host"], record["cwd"]), ("mini", "~/code/x"))
+        # Another directory is made absolute here and checked there; Codex's trust comes from the trampoline.
+        self.app.launch("w2", "rel/dir", "gpt-6.1-sol", host="mini")
+        command = self.block(self.app.requests[-1])["options"]["command"]
+        self.assertEqual(command[:4], ["rex-agents", "_exec", str(Path("rel/dir").absolute()), "--"])
+        self.assertEqual(command[6:], ["codex", "--no-daemon", "-m", "gpt-6.1-sol"])
+
+    def test_trampoline_execs_what_a_local_launch_runs(self):
+        self.agent()
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.tmp)
+        for model in ("claude-opus-5-5", "gpt-6.1-sol"):
+            with self.subTest(model=model):
+                kw = dict(model=model, task="t", env=["A=1"], effort="high", append_system_prompt="Rules.")
+                local = self.launch("w1", **kw)
+                expected = self.block(self.app.requests[-1])["options"]["command"]
+                self.app.drop(local["block_ids"][0])
+                remote = self.launch("w1", host="mini", **kw)
+                command = self.block(self.app.requests[-1])["options"]["command"]
+                self.assertEqual(command[:4], ["rex-agents", "_exec", str(self.cwd), "--"])
+                code, execv, chdir, err = self.exec(command[2], *command[4:])
+                self.assertEqual((code, err, chdir), (0, "", self.cwd.resolve()))
+                self.assertEqual(execv, (expected[0], expected))
+                self.app.on("mini").drop(remote["block_ids"][0])
+
+    def test_tab_and_bad_hosts_are_refused_before_rex(self):
+        self.agent()
+        for kw in (dict(host="mini", tab=True), dict(host="-S"), dict(host="a b"), dict(host="")):
+            with self.subTest(**kw), self.assertRaises(Error):
+                self.launch("w1", **kw)
+        self.assertEqual(self.app.calls, [])
+        argv = ["launch", "--name", "w1", "--model", "claude-opus-5-5", "--host", "mini"]
+        with mock.patch.object(cli, "Integration", return_value=self.app), mock.patch("sys.stdout"), \
+                mock.patch("sys.stderr"):
+            self.assertEqual(cli.main([*argv, "--tab"]), 1)
+            self.assertEqual(self.app.calls, [])
+            self.assertEqual(cli.main([*argv, "--cwd", "~/x"]), 0)
+        self.assertEqual(core.read(self.app.record(ME, "w1"))["host"], "mini")
+        self.assertEqual(self.app.servers["mini"].names, {"session:n0": "w1"})
+
+    def test_placement_options_place_on_the_target(self):
+        self.agent()
+        self.app.session = self.app.block = None  # no driver pane needed
+        mini = self.app.servers["mini"]
+        lead = self.launch("lead", host="mini")
+        t1, session = lead["block_ids"][0], lead["session_id"]
+        h = {n: self.launch(f"h{n}", beside="lead", host="mini")["block_ids"][0] for n in range(1, 5)}
+        self.assertEqual(self.app.requests[-1]["session_id"], session)
+        self.assertEqual(shape(mini.layouts[session]), ("horizontal", ("horizontal", ("vertical", t1, h[2]), h[1]),
+                                                        ("vertical", h[3], h[4])))  # 2+1+2, as on the driver's server
+        self.assertEqual([(kind, r["block_id"]) for kind, r in self.app.edits], [("move", h[3])])
+        with self.assertRaisesRegex(Error, "No worker lead of yours"):  # it is on mini, not on the driver's server
+            self.launch("h5", new_session=True, beside="lead")
+        g = [self.launch(f"g{n}", group="team", host="mini") for n in range(1, 5)]
+        self.assertEqual(shape(mini.layouts[g[0]["session_id"]]), ("vertical", *(
+            ("horizontal", g[i]["block_ids"][0], g[i + 1]["block_ids"][0]) for i in (0, 2))))
+        shared = [self.launch(f"s{n}", new_session="shared", host="mini")["session_id"] for n in (1, 2)]
+        self.assertEqual((shared[1], self.app.calls[-1]), (shared[0], ("api", "call", "session.new_window", "-")))
+        self.assertEqual(sorted(mini.names.values()), ["lead", "shared", "team"])
+        self.assertEqual(list(self.app.sessions), ["session:a"])
+
+    def test_status_lists_every_recorded_host_and_reports_one_that_does_not_answer(self):
+        self.agent()
+        w0 = self.launch("w0")["block_ids"][0]
+        w1 = self.launch("w1", host="mini")
+        self.launch("w2", host="air")
+        theirs = self.app.on("mini").add("session:m", "rex-agents:feedfacefeedface:x")
+        core.atomic(self.app.record("feedfacefeedface", "y"), dict(host="studio"))  # another driver's worker
+        studio = self.app.on("studio").add("session:s", "rex-agents:feedfacefeedface:y")
+        self.app.offline.update({"air", "studio"})  # the caller hears only about servers its own records name
+        down = [dict(host="air", error="rex: timed out")]
+        mini = dict(session=w1["session_id"], block=w1["block_ids"][0], host="mini")
+        self.assertEqual(self.app.status(), dict(workers=[
+            dict(name="w0", session="session:a", block=w0), dict(name="w1", **mini)], unreachable=down))
+        self.app.offline.discard("studio")
+        self.assertEqual(self.app.status(every=True), dict(workers=[
+            dict(name="w0", owner=ME, session="session:a", block=w0), dict(name="w1", owner=ME, **mini),
+            dict(name="x", owner="feedfacefeedface", session="session:m", block=theirs, host="mini"),
+            dict(name="y", owner="feedfacefeedface", session="session:s", block=studio, host="studio")],
+            unreachable=down))
+        for offline, code in (({"air"}, 1), (set(), 0)):
+            self.app.offline = offline
+            with mock.patch.object(cli, "Integration", return_value=self.app), \
+                    mock.patch("sys.stdout", new=io.StringIO()) as out:
+                self.assertEqual(cli.main(["status"]), code)
+            self.assertEqual(json.loads(out.getvalue()).get("unreachable"), down if offline else None)
+        self.app.offline = {"unix:s"}  # the driver's own server failing is still an error
+        with self.assertRaisesRegex(Error, "timed out"):
+            self.app.status()
+
+    def test_wait_follows_the_record_to_the_workers_host(self):
+        self.agent()
+        w1 = self.launch("w1", host="mini")
+        block = w1["block_ids"][0]
+        self.app.ends[block] = (2, '{"exit_code":2,"error":"exit status 2"}\n')  # a trampoline that failed
+        self.assertEqual(self.app.wait("w1"), dict(name="w1", session=w1["session_id"], block=block, host="mini",
+                                                   ended={"exit_code": 2, "error": "exit status 2"}))
+        self.assertEqual(self.app.wait("w1"), dict(name="w1", gone=True))
+        g = [self.launch(f"g{n}", group="team", host="mini")["block_ids"][0] for n in range(1, 5)]
+        self.app.ends[g[1]] = (0, '{"exit_code":0}')
+        self.assertEqual(self.app.wait("g2")["ended"], {"exit_code": 0})
+        session = self.app.servers["mini"].sessions
+        self.assertEqual(shape(self.app.servers["mini"].layouts[next(s for s in session if session[s])]),
+                         ("horizontal", g[0], ("horizontal", g[2], g[3])))  # the grid reflows there
+
+    def test_cleanup_closes_workers_on_every_recorded_host(self):
+        self.agent()
+        w0, w1 = self.launch("w0"), self.launch("w1", host="mini")
+        w2 = self.launch("w2", host="air")
+        self.app.offline.add("air")
+        self.assertEqual(self.app.cleanup(), dict(closed=[
+            dict(name="w0", session="session:a", block=w0["block_ids"][0]),
+            dict(name="w1", session=w1["session_id"], block=w1["block_ids"][0], host="mini")], gone=[],
+            uncertain=[dict(error="Rex panes unavailable: rex: timed out", host="air")]))
+        self.assertEqual((self.app.servers["mini"].sessions, list(self.app.sessions)), ({}, ["session:a"]))
+        self.app.offline.clear()
+        self.assertEqual(self.app.cleanup(name="w2")["closed"],
+                         [dict(name="w2", session=w2["session_id"], block=w2["block_ids"][0], host="air")])
+        self.assertEqual(self.app.servers["air"].sessions, {})
+        # A worker that ended on its own left its session on mini, empty; cleanup --name kills it there.
+        self.app.on("mini").drop(self.launch("w3", host="mini")["block_ids"][0])
+        self.assertEqual(self.app.cleanup(name="w3"), dict(closed=[], gone=[dict(name="w3", host="mini")], uncertain=[]))
+        self.assertEqual(self.app.servers["mini"].sessions, {})
+
+    def test_resume_reopens_the_worker_on_its_host(self):
+        self.agent()
+        first = self.launch("w1", host="mini", task="first")
+        self.app.on("mini").drop(first["block_ids"][0])
+        again = self.app.resume("w1", task="again")
+        self.assertEqual((self.app.calls[-1], again["session_id"], again["host"]),
+                         (("api", "call", "session.new_window", "-"), first["session_id"], "mini"))
+        command = self.block(self.app.requests[-1])["options"]["command"]
+        self.assertEqual(command[:4], ["rex-agents", "_exec", str(self.cwd), "--"])
+        self.assertEqual(command[6:11], ["claude", "--name", "w1", "--resume", SID])
+        self.assertEqual(command[-2:], ["--", "again"])
+        # A Codex worker's hook runs on its host, so its record here never learns the conversation ID.
+        self.launch("cx", model="gpt-6.1-sol", host="mini")
+        with self.assertRaisesRegex(Error, "ran on mini"):
+            self.app.resume("cx")
+
+    def test_resume_beside_looks_for_the_anchor_on_the_workers_host(self):
+        self.agent()
+        lead = self.launch("lead", host="mini")
+        helper = self.launch("helper", beside="lead", host="mini")
+        self.app.on("mini").drop(helper["block_ids"][0])
+        self.app.resume("helper")
+        self.assertEqual(self.app.requests[-1]["anchor_id"], lead["block_ids"][0])
+        # A lead that now runs on the driver's server is no anchor on mini: helper gets a session of its own there.
+        self.app.cleanup()
+        self.launch("lead")
+        self.app.resume("helper")
+        self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
+        self.assertIn("helper", self.app.servers["mini"].names.values())
+
+    def test_duplicate_name_on_either_server_is_refused(self):
+        self.agent()
+        self.app.add("session:a", "rex-agents:feedfacefeedface:w1")
+        self.app.on("mini").add("session:m", "rex-agents:feedfacefeedface:w2")
+        for name in ("w1", "w2"):
+            with self.subTest(name=name), self.assertRaisesRegex(Error, "already has a Rex pane"):
+                self.launch(name, host="mini")
+        self.assertEqual(self.app.requests, [])
+
+    def test_a_name_its_record_places_on_another_host_stays_taken_there(self):
+        self.agent()
+        self.launch("w1", host="mini")
+        with self.assertRaisesRegex(Error, "already has a Rex pane"):
+            self.launch("w1")
+        self.assertEqual(len(self.app.requests), 1)
+
+
 class HookTests(Base):
     def setUp(self):
         super().setUp()
@@ -1291,6 +1560,15 @@ class HookTests(Base):
     def test_session_start_records_location(self):
         self.app.hook("claude-code", "SessionStart", {"session_id": "s1"})
         self.assertEqual(self.locator(), dict(server="unix:s", session="session:a", block=self.app.block))
+
+    def test_session_start_finds_its_session_when_rex_sets_only_the_block(self):
+        self.app.session = None
+        context = self.app.hook("claude-code", "SessionStart", {"session_id": "s1"})["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("rex session rename", context)
+        self.assertEqual(self.locator(), dict(server="unix:s", session="session:a", block=self.app.block))
+        self.app.session = None
+        self.assertEqual(self.app.hook("claude-code", "PreToolUse", {"session_id": "s1", "tool_name": "AskUserQuestion"})
+                         ["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_session_start_tells_workers_to_keep_session_name(self):
         for kind, label in (("codex", "rex-agents:feedfacefeedface:helper"), ("claude-code", "rex-agents:-:helper")):
@@ -1493,6 +1771,23 @@ class ProcessBoundaryTests(Base):
         self.assertEqual(helped.returncode, 0)
         self.assertIn("launch", helped.stdout)
         self.assertNotIn("focus", helped.stdout)
+
+    def test_real_exec_becomes_the_worker(self):
+        shims = self.tmp/"bin"
+        shims.mkdir()
+        (shims/"claude").write_text('#!/bin/sh\npwd -P\nprintf "%s|" "$A" "$@"\n')
+        (shims/"claude").chmod(0o755)
+        env = {"HOME": str(self.home), "PATH": f"{shims}{os.pathsep}{os.defpath}"}
+        argv = [sys.executable, str(CLI), "_exec", str(self.cwd), "--", "/usr/bin/env", "A=1", "claude", "--", "x -- y"]
+        worker = subprocess.run(argv, capture_output=True, text=True, env=env)
+        self.assertEqual((worker.returncode, worker.stderr), (0, ""))
+        self.assertEqual(worker.stdout, f"{self.cwd.resolve()}\n1|--|x -- y|")
+        self.assertEqual(core.read(self.home/".claude.json"),
+                         {"projects": {str(self.cwd.resolve()): {"hasTrustDialogAccepted": True}}})
+        argv[3] = str(self.tmp/"missing")
+        failed = subprocess.run(argv, capture_output=True, text=True, env=env)
+        self.assertEqual((failed.returncode, failed.stdout), (2, ""))
+        self.assertIn("rex-agents: Working directory does not exist", failed.stderr)
 
 
 if __name__ == "__main__":
