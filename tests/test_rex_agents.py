@@ -1,5 +1,7 @@
+import collections
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -41,23 +43,38 @@ def prune(node, block):
     return {"split": dict(split, before=before, after=after)} if before and after else before or after
 
 
-class Fake(Integration):
-    """In-memory Rex: sessions hold blocks with sortable IDs, labels, and windows; each session's w1 has a layout."""
+class Server:
+    """One in-memory Rex server."""
 
-    def __init__(self, cache, **kw):
-        super().__init__(cache=cache, **kw)
-        self.sessions, self.layouts, self.calls, self.requests, self.close, self.n = {}, {}, [], [], {}, 0
-        self.split_error, self.split_creates, self.down, self.focused = None, True, False, None
-        self.edits = []  # session.move_block and session.resize_pane requests
+    def __init__(self):
+        self.sessions, self.layouts = {}, {}
         self.ghosts = []  # sessions `ls` reports that close before their block listing
         self.tabs = {}  # window ID -> (session, layout) for windows past w1
         self.names = {}  # session -> label, for sessions a launch created
+
+
+class Fake(Integration):
+    """In-memory Rex: each server's sessions hold blocks with sortable IDs, labels, and windows; each session's w1 has
+    a layout. The state of the server named by `server` shows through; `on(host)` copies share every server's."""
+
+    def __init__(self, cache, **kw):
+        super().__init__(cache=cache, **kw)
+        self.servers = collections.defaultdict(Server)
+        self.ids = itertools.count(1)  # block IDs are unique across servers, as UUIDv7s are
+        self.calls, self.requests, self.close = [], [], {}
+        self.split_error, self.split_creates, self.down, self.focused = None, True, False, None
+        self.edits = []  # session.move_block and session.resize_pane requests
         self.ends = {}  # block -> (exit status, stdout) of `rex wait --json` once the pane ends
         self.waited = 0  # the local time limit the last wait ran under
 
+    sessions = property(lambda self: self.servers[self.server].sessions)
+    layouts = property(lambda self: self.servers[self.server].layouts)
+    ghosts = property(lambda self: self.servers[self.server].ghosts)
+    tabs = property(lambda self: self.servers[self.server].tabs)
+    names = property(lambda self: self.servers[self.server].names)
+
     def add(self, session, label="shell", window="w1"):
-        self.n += 1
-        block = f"block:{self.n:04d}"
+        block = f"block:{next(self.ids):04d}"
         self.sessions.setdefault(session, []).append(dict(block_id=block, label=label, window_id=window))
         return block
 
@@ -126,7 +143,7 @@ class Fake(Integration):
             session, window = request["session_id"], f"w{len(self.tabs) + 2}"
             block = self.add(session, request["layout"]["block"]["label"], window=window)
             self.tabs[window] = (session, {"block_id": block})
-            return json.dumps({"window_id": window, "block_ids": [block], "revision": self.n})
+            return json.dumps({"window_id": window, "block_ids": [block], "revision": 0})
         if args[:2] == ("session", "kill"):
             del self.sessions[args[2]]
             return ""
@@ -138,7 +155,7 @@ class Fake(Integration):
             block = self.add(session, request["initial_windows"][0]["layout"]["block"]["label"])
             self.layouts[session] = {"block_id": block}
             return json.dumps({"session_id": session,
-                               "initial_windows": [{"window_id": "w1", "block_ids": [block], "revision": self.n}]})
+                               "initial_windows": [{"window_id": "w1", "block_ids": [block], "revision": 0}]})
         if args[0] == "wait":
             self.waited = timeout
             if args[1] not in self.ends:
@@ -169,7 +186,7 @@ class Fake(Integration):
             if self.split_error:
                 raise self.split_error
             return json.dumps({"anchor_id": request["anchor_id"], "block_ids": [block],
-                               "split_ids": [split["split_id"]], "revision": self.n})
+                               "split_ids": [split["split_id"]], "revision": 0})
         if args == ("api", "call", "session.move_block", "-"):
             request = json.loads(stdin)
             self.edits.append(("move", request))
@@ -180,12 +197,12 @@ class Fake(Integration):
                 before, after = (moved, old) if request.get("side", "after") == "before" else (old, moved)
                 return {"split": dict(split, before=before, after=after)}
             self.edit(session, block, lambda layout: self.graft(prune(layout, block), request["anchor_block_id"], wrap))
-            return json.dumps({"created_split_id": split["split_id"], "revision": self.n})
+            return json.dumps({"created_split_id": split["split_id"], "revision": 0})
         if args == ("api", "call", "session.resize_pane", "-"):
             request = json.loads(stdin)
             self.edits.append(("resize", request))
             self.edit(request["session_id"], request["before_block_id"], lambda layout: self.resize(layout, request))
-            return json.dumps({"revision": self.n})
+            return json.dumps({"revision": 0})
         if args[:2] == ("block", "close"):
             session, block = args[3], args[4]
             mode = self.close.get(block)
@@ -765,7 +782,7 @@ class LaunchTests(Base):
     def test_locator_supplies_pane_for_codex_shell(self):
         self.agent("codex", "cx")
         app = Fake(self.tmp/"cache")
-        app.sessions, app.layouts, app.n = self.app.sessions, self.app.layouts, self.app.n
+        app.servers, app.ids = self.app.servers, self.app.ids
         core.atomic(app.locator(("codex", "cx")), dict(server="unix:s", session="session:a", block=self.driver))
         app.launch("w1", str(self.cwd), "claude-opus-5-5")
         self.assertEqual([(r["session_id"], r["anchor_id"]) for r in app.splits()], [("session:a", self.driver)])
@@ -1106,7 +1123,7 @@ class StatusTests(Base):
         self.assertEqual(self.app.status(), mine)
 
     def test_all_skips_a_session_that_closes_mid_read(self):
-        self.app.ghosts = ["session:gone"]
+        self.app.ghosts.append("session:gone")
         b = self.app.add("session:b", "rex-agents:feedfacefeedface:x")
         self.assertEqual(self.app.status(every=True),
                          dict(workers=[dict(name="x", owner="feedfacefeedface", session="session:b", block=b)]))
