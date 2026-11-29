@@ -1355,7 +1355,7 @@ class HostTests(Base):
             "rex-agents", "_exec", "~/code/x", "--", "/usr/bin/env", f"{core.RECORD}={self.app.record(ME, 'w1')}",
             f"CLAUDE_CONFIG_DIR={config}", "claude", "--name", "w1", "--session-id", SID, "--settings",
             '{"crossSessionInbound":"accept"}', "--model", "claude-opus-5-5", "--effort", "high", "--", "t"],
-            cwd="~/code/x", interactive=True))
+            cwd="~/code/x", interactive=True, exit=dict(quick_exit_threshold_ms=core.QUICK_EXIT_MS)))
         self.assertEqual((result["host"], self.app.servers["mini"].names[result["session_id"]]), ("mini", "w1"))
         self.assertEqual(list(self.app.sessions), ["session:a"])
         self.assertFalse(config.exists())

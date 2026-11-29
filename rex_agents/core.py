@@ -47,6 +47,8 @@ RECORDED = ("cwd", "model", "effort", "tab", "beside", "new_session", "env", "pe
             "group", "append_system_prompt", "settings", "host")
 NOT_FOUND = r'(block|session) target "[^"\n]+" not found'
 TERMINAL = "com.superlogical.terminal.shell"
+# A remote pane that fails this soon stays open with its error. A trampoline failure on host air ended 1.6 s after launch.
+QUICK_EXIT_MS = 15000
 
 
 class Error(Exception):
@@ -649,9 +651,11 @@ class Integration:
                                path_prepend=[p for p in os.environ.get("PATH", "").split(os.pathsep) if p])
             else:
                 # The target's interactive shell finds rex-agents on the PATH its ~/.zshrc sets, as its terminals do.
-                # Rex starts a missing cwd in home, so the trampoline checks it before it execs argv.
+                # Rex starts a missing cwd in home, so the trampoline checks it before it execs argv. Rex keeps a pane
+                # open only after a failure under 250 ms; an interactive shell outlasts that, so a trampoline's error
+                # would vanish with its pane before `wait` attaches.
                 options = dict(command=["rex-agents", "_exec", str(directory), "--", *argv], cwd=str(directory),
-                               interactive=True)
+                               interactive=True, exit=dict(quick_exit_threshold_ms=QUICK_EXIT_MS))
             layout = {"block": dict(flavor=TERMINAL, label=label, options=options)}
             if (new_session or group) and not session:
                 # A Rex session named after the worker or the label. Rex attaches no client to it, so focus stays put.

@@ -104,7 +104,7 @@ def main(argv=None):
         return 0
     except (Error, OSError, ValueError) as exc:
         print(f"rex-agents: {exc}", file=sys.stderr)
-        # A failed trampoline ends its pane, and only `wait` sees this status.
+        # A failed trampoline's pane stays open with this error (QUICK_EXIT_MS), and `wait` reports the status.
         return 2 if args.command == "_exec" else 1
 
 
