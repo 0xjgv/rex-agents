@@ -364,7 +364,7 @@ Evidence: `.verification/resume-2026-11-16/`. Fixture-only: the Codex path (`Ses
 
 ## Cross-machine workers (2026-11-29)
 
-`launch --host HOST` opens a worker on another machine's Rex server, through the `rex-agents _exec` trampoline, and `status`, `wait`, `cleanup`, and `resume` follow the worker's record there. Nothing here has run against a second machine yet. Live checks come later.
+`launch --host HOST` opens a worker on another machine's Rex server, through the `rex-agents _exec` trampoline, and `status`, `wait`, `cleanup`, and `resume` follow the worker's record there.
 
 Probe, local server only: `rex api call block_creator.list` documents the terminal options. `interactive` makes the shell that runs `command` read its interactive startup files, such as `~/.zshrc`. A `cwd` that does not exist starts the terminal in the home directory. Reported from host `air`, not re-run here: its non-interactive login shell's PATH lacks `~/.local/bin`.
 
@@ -380,12 +380,21 @@ Fixture-only, with one in-memory Rex per server:
 
 Process-level: the real `bin/rex-agents _exec` execs a stand-in `claude` from PATH in the resolved directory, with the task's `--` intact, and exits 2 with `rex-agents: Working directory does not exist` for a missing one.
 
+Live, driver on this MacBook (Rex 0.1.0-preview.23, Claude Code 2.1.332), the branch checked out on `mini` (Rex preview.25) and `air` for the run, worker names `xh-*`:
+
+- `launch --host mini --cwd '~/Code/rex-agents' --model claude-haiku-5-5` opened Haiku 5.5 on the driver's work login (`CLAUDE_CONFIG_DIR=~/.claude-work`, which mini has), with no trust prompt. It answered `XHOST-OK /Users/juan/Code/rex-agents 0xjgv-mini.local`. `status` listed it with `host: mini`.
+- `wait` from the driver returned `{"host": "mini", "ended": {"exit_code": 0}}` after the worker ran `/exit`. `resume --name xh-claude` reopened it in its emptied mini session on its own conversation: `RESUMED XHOST-OK …`.
+- A Codex worker (`gpt-6-luna`) on mini answered `CODEX-OK /Users/juan/Code/rex-agents 0xjgv-mini.local`.
+- `--cwd /nonexistent/dir` on mini: `wait` gave `exit_code` 2 and the pane showed `rex-agents: Working directory does not exist: /nonexistent/dir`.
+- On `air`, which has no `~/.claude-work`, the default launch failed with `rex-agents: Claude config directory does not exist on this host`. Before the quick-exit threshold, the pane closed first and `wait` said `gone`. With `quick_exit_threshold_ms` 15000, `wait` gave `exit_code` 2 and the pane kept the error; launch to exit took 1.6 s. With `--env CLAUDE_CONFIG_DIR=/Users/juan/.claude`, Claude started in `~/Code/rex-agents` on air and stopped at Claude Code's first-run theme picker: air's Claude Code was never set up.
+- Air's interactive shell found `rex-agents` and `claude`; its non-interactive login PATH lacks `~/.local/bin`.
+- The worker's pane on mini carried `REX_BLOCK` only, no `REX_SESSION` or `REX_SERVER`, so its hooks returned early. With the hook fix, the remote worker's `AskUserQuestion` was denied with `RELAY` and mini wrote its locator.
+- `cleanup` with no name closed five workers on two hosts (`closed`, none `uncertain`) and left no `xh-*` session on either. A local `--new-session` launch from the branch answered `LOCAL-OK` and cleaned up.
+
 Not verified:
 
-- A launch to a real host: whether `interactive: true` finds `rex-agents`, and the host's harness login, trust, and hooks (`KEEP_NAME`, `RELAY`, permission notifications).
 - The exit code when the host's shell finds no `rex-agents` (127 by shell convention).
-- A long `wait` on a remote pane, and how a dropped connection ends it.
-- A remote Claude `resume` against the transcript on the host, and a Codex worker on a host.
-- Reason messages between a driver and a worker on different machines.
+- How a dropped connection ends a long remote `wait`.
+- Reason messages between a driver and a worker on different machines, and permission-prompt notifications from a remote worker.
 
-The suite has 119 tests.
+The suite has 120 tests.
