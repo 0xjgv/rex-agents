@@ -36,6 +36,8 @@ def parser():
                         help="Append this file's text to the worker's system prompt (Codex: developer instructions)")
     launch.add_argument("--settings", metavar="JSON", help="Claude Code settings for the worker, as a JSON object")
     launch.add_argument("--env", action="append", metavar="KEY=VALUE", help="Set a worker variable; repeatable")
+    launch.add_argument("--host", metavar="HOST",
+                        help="Run the worker on another machine's Rex server: a `rex hosts` label or an address")
     where = launch.add_mutually_exclusive_group()
     where.add_argument("--group", metavar="NAME", help="Share session NAME, with one worker grid per conversation")
     where.add_argument("--tab", action="store_true", help="Open the worker in a new tab of the driver's session")
@@ -71,7 +73,7 @@ def main(argv=None):
             result = app.launch(args.name, args.cwd, args.model, task(args), effort=args.effort, tab=args.tab,
                                 beside=args.beside, new_session=args.new_session, env=args.env,
                                 permission_mode=args.permission_mode, disallowed_tools=args.disallowed_tools,
-                                group=args.group, settings=args.settings,
+                                group=args.group, settings=args.settings, host=args.host,
                                 append_system_prompt=args.append_system_prompt_file
                                 and Path(args.append_system_prompt_file).read_text())
         elif args.command == "resume":

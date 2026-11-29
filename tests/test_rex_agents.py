@@ -250,8 +250,8 @@ class Base(unittest.TestCase):
         return self.app.launch(name, str(self.cwd), model, **kw)
 
     def block(self, request):
-        """The new pane in a session.new_split request."""
-        return request["layout"]["block"]
+        """The new pane in a session.new_split, session.new_window, or session.create request."""
+        return (request.get("layout") or request["initial_windows"][0]["layout"])["block"]
 
     def argv(self, request):
         """The worker's argv without the record path that every launch passes its hook."""
@@ -262,6 +262,14 @@ class Base(unittest.TestCase):
     def placed(self):
         request = self.app.splits()[-1]
         return request["anchor_id"], request["direction"], request["ratio"]
+
+    def exec(self, cwd, *argv):
+        """Exit status, (path, argv) given to os.execv or None, directory given to os.chdir or None, and stderr."""
+        with mock.patch.object(cli.os, "execv") as execv, mock.patch.object(cli.os, "chdir") as chdir, \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            code = cli.main(["_exec", str(cwd), "--", *argv])
+        return (code, execv.call_args and execv.call_args.args, chdir.call_args and chdir.call_args.args[0],
+                err.getvalue())
 
 
 class LaunchTests(Base):
@@ -1289,14 +1297,6 @@ class ResumeTests(Base):
 class ExecTests(Base):
     """`_exec` runs in a remote worker's pane, on the worker's host."""
 
-    def exec(self, cwd, *argv):
-        """Exit status, (path, argv) given to os.execv or None, directory given to os.chdir or None, and stderr."""
-        with mock.patch.object(cli.os, "execv") as execv, mock.patch.object(cli.os, "chdir") as chdir, \
-                mock.patch("sys.stderr", new=io.StringIO()) as err:
-            code = cli.main(["_exec", str(cwd), "--", *argv])
-        return (code, execv.call_args and execv.call_args.args, chdir.call_args and chdir.call_args.args[0],
-                err.getvalue())
-
     def test_claude_trusts_the_directory_in_the_named_config_dir_then_execs(self):
         work, config = self.home/"work", self.tmp/"cfg"
         work.mkdir()
@@ -1336,6 +1336,105 @@ class ExecTests(Base):
                 self.assertIn(error, err)
         self.assertFalse(config.exists())
         self.assertFalse((self.tmp/".claude.json").exists())
+
+
+class HostTests(Base):
+    """Workers on another machine's Rex server, "mini"; the driver's own is "unix:s"."""
+
+    def test_launch_opens_the_trampoline_on_the_target_and_nothing_on_the_driver(self):
+        self.agent()
+        config = self.tmp/"claude-work"
+        os.environ.update(PATH="/caller/bin", CLAUDE_CONFIG_DIR=str(config))
+        with mock.patch.object(core.shutil, "which", return_value=None):  # the driver needs no harness
+            result = self.app.launch("w1", "~/code/x", "claude-opus-5-5", task="t", effort="high", host="mini")
+        request = self.app.requests[-1]
+        self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
+        self.assertEqual((request["label"], request["initial_windows"][0]["window_label"]), ("w1", "w1"))
+        self.assertEqual(self.block(request)["options"], dict(command=[
+            "rex-agents", "_exec", "~/code/x", "--", "/usr/bin/env", f"{core.RECORD}={self.app.record(ME, 'w1')}",
+            f"CLAUDE_CONFIG_DIR={config}", "claude", "--name", "w1", "--session-id", SID, "--settings",
+            '{"crossSessionInbound":"accept"}', "--model", "claude-opus-5-5", "--effort", "high", "--", "t"],
+            cwd="~/code/x", interactive=True))
+        self.assertEqual((result["host"], self.app.servers["mini"].names[result["session_id"]]), ("mini", "w1"))
+        self.assertEqual(list(self.app.sessions), ["session:a"])
+        self.assertFalse(config.exists())
+        self.assertFalse((self.home/".claude.json").exists())
+        record = core.read(self.app.record(ME, "w1"))
+        self.assertEqual((record["host"], record["cwd"]), ("mini", "~/code/x"))
+        # Another directory is made absolute here and checked there; Codex's trust comes from the trampoline.
+        self.app.launch("w2", "rel/dir", "gpt-6.1-sol", host="mini")
+        command = self.block(self.app.requests[-1])["options"]["command"]
+        self.assertEqual(command[:4], ["rex-agents", "_exec", str(Path("rel/dir").absolute()), "--"])
+        self.assertEqual(command[6:], ["codex", "--no-daemon", "-m", "gpt-6.1-sol"])
+
+    def test_trampoline_execs_what_a_local_launch_runs(self):
+        self.agent()
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.tmp)
+        for model in ("claude-opus-5-5", "gpt-6.1-sol"):
+            with self.subTest(model=model):
+                kw = dict(model=model, task="t", env=["A=1"], effort="high", append_system_prompt="Rules.")
+                local = self.launch("w1", **kw)
+                expected = self.block(self.app.requests[-1])["options"]["command"]
+                self.app.drop(local["block_ids"][0])
+                remote = self.launch("w1", host="mini", **kw)
+                command = self.block(self.app.requests[-1])["options"]["command"]
+                self.assertEqual(command[:4], ["rex-agents", "_exec", str(self.cwd), "--"])
+                code, execv, chdir, err = self.exec(command[2], *command[4:])
+                self.assertEqual((code, err, chdir), (0, "", self.cwd.resolve()))
+                self.assertEqual(execv, (expected[0], expected))
+                self.app.on("mini").drop(remote["block_ids"][0])
+
+    def test_tab_and_bad_hosts_are_refused_before_rex(self):
+        self.agent()
+        for kw in (dict(host="mini", tab=True), dict(host="-S"), dict(host="a b"), dict(host="")):
+            with self.subTest(**kw), self.assertRaises(Error):
+                self.launch("w1", **kw)
+        self.assertEqual(self.app.calls, [])
+        argv = ["launch", "--name", "w1", "--model", "claude-opus-5-5", "--host", "mini"]
+        with mock.patch.object(cli, "Integration", return_value=self.app), mock.patch("sys.stdout"), \
+                mock.patch("sys.stderr"):
+            self.assertEqual(cli.main([*argv, "--tab"]), 1)
+            self.assertEqual(self.app.calls, [])
+            self.assertEqual(cli.main([*argv, "--cwd", "~/x"]), 0)
+        self.assertEqual(core.read(self.app.record(ME, "w1"))["host"], "mini")
+        self.assertEqual(self.app.servers["mini"].names, {"session:n0": "w1"})
+
+    def test_placement_options_place_on_the_target(self):
+        self.agent()
+        self.app.session = self.app.block = None  # no driver pane needed
+        mini = self.app.servers["mini"]
+        lead = self.launch("lead", host="mini")
+        t1, session = lead["block_ids"][0], lead["session_id"]
+        h = {n: self.launch(f"h{n}", beside="lead", host="mini")["block_ids"][0] for n in range(1, 5)}
+        self.assertEqual(self.app.requests[-1]["session_id"], session)
+        self.assertEqual(shape(mini.layouts[session]), ("horizontal", ("horizontal", ("vertical", t1, h[2]), h[1]),
+                                                        ("vertical", h[3], h[4])))  # 2+1+2, as on the driver's server
+        self.assertEqual([(kind, r["block_id"]) for kind, r in self.app.edits], [("move", h[3])])
+        with self.assertRaisesRegex(Error, "No worker lead of yours"):  # it is on mini, not on the driver's server
+            self.launch("h5", new_session=True, beside="lead")
+        g = [self.launch(f"g{n}", group="team", host="mini") for n in range(1, 5)]
+        self.assertEqual(shape(mini.layouts[g[0]["session_id"]]), ("vertical", *(
+            ("horizontal", g[i]["block_ids"][0], g[i + 1]["block_ids"][0]) for i in (0, 2))))
+        shared = [self.launch(f"s{n}", new_session="shared", host="mini")["session_id"] for n in (1, 2)]
+        self.assertEqual((shared[1], self.app.calls[-1]), (shared[0], ("api", "call", "session.new_window", "-")))
+        self.assertEqual(sorted(mini.names.values()), ["lead", "shared", "team"])
+        self.assertEqual(list(self.app.sessions), ["session:a"])
+
+    def test_duplicate_name_on_either_server_is_refused(self):
+        self.agent()
+        self.app.add("session:a", "rex-agents:feedfacefeedface:w1")
+        self.app.on("mini").add("session:m", "rex-agents:feedfacefeedface:w2")
+        for name in ("w1", "w2"):
+            with self.subTest(name=name), self.assertRaisesRegex(Error, "already has a Rex pane"):
+                self.launch(name, host="mini")
+        self.assertEqual(self.app.requests, [])
+
+    def test_a_name_its_record_places_on_another_host_stays_taken_there(self):
+        self.agent()
+        self.launch("w1", host="mini")
+        with self.assertRaisesRegex(Error, "already has a Rex pane"):
+            self.launch("w1")
+        self.assertEqual(len(self.app.requests), 1)
 
 
 class HookTests(Base):
