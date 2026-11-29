@@ -63,6 +63,7 @@ class Fake(Integration):
         self.ids = itertools.count(1)  # block IDs are unique across servers, as UUIDv7s are
         self.calls, self.requests, self.close = [], [], {}
         self.split_error, self.split_creates, self.down, self.focused = None, True, False, None
+        self.offline = set()  # servers that do not answer
         self.edits = []  # session.move_block and session.resize_pane requests
         self.ends = {}  # block -> (exit status, stdout) of `rex wait --json` once the pane ends
         self.waited = 0  # the local time limit the last wait ran under
@@ -123,7 +124,7 @@ class Fake(Integration):
 
     def rex(self, *args, stdin=None, timeout=12):
         self.calls.append(args)
-        if self.down:
+        if self.down or self.server in self.offline:
             raise Error("rex: timed out")
         if args == ("ls", "--json"):
             return json.dumps({"sessions": [{"session_id": s, "label": self.names.get(s, s)}
@@ -1419,6 +1420,35 @@ class HostTests(Base):
         self.assertEqual((shared[1], self.app.calls[-1]), (shared[0], ("api", "call", "session.new_window", "-")))
         self.assertEqual(sorted(mini.names.values()), ["lead", "shared", "team"])
         self.assertEqual(list(self.app.sessions), ["session:a"])
+
+    def test_status_lists_every_recorded_host_and_reports_one_that_does_not_answer(self):
+        self.agent()
+        w0 = self.launch("w0")["block_ids"][0]
+        w1 = self.launch("w1", host="mini")
+        self.launch("w2", host="air")
+        theirs = self.app.on("mini").add("session:m", "rex-agents:feedfacefeedface:x")
+        core.atomic(self.app.record("feedfacefeedface", "y"), dict(host="studio"))  # another driver's worker
+        studio = self.app.on("studio").add("session:s", "rex-agents:feedfacefeedface:y")
+        self.app.offline.update({"air", "studio"})  # the caller hears only about servers its own records name
+        down = [dict(host="air", error="rex: timed out")]
+        mini = dict(session=w1["session_id"], block=w1["block_ids"][0], host="mini")
+        self.assertEqual(self.app.status(), dict(workers=[
+            dict(name="w0", session="session:a", block=w0), dict(name="w1", **mini)], unreachable=down))
+        self.app.offline.discard("studio")
+        self.assertEqual(self.app.status(every=True), dict(workers=[
+            dict(name="w0", owner=ME, session="session:a", block=w0), dict(name="w1", owner=ME, **mini),
+            dict(name="x", owner="feedfacefeedface", session="session:m", block=theirs, host="mini"),
+            dict(name="y", owner="feedfacefeedface", session="session:s", block=studio, host="studio")],
+            unreachable=down))
+        for offline, code in (({"air"}, 1), (set(), 0)):
+            self.app.offline = offline
+            with mock.patch.object(cli, "Integration", return_value=self.app), \
+                    mock.patch("sys.stdout", new=io.StringIO()) as out:
+                self.assertEqual(cli.main(["status"]), code)
+            self.assertEqual(json.loads(out.getvalue()).get("unreachable"), down if offline else None)
+        self.app.offline = {"unix:s"}  # the driver's own server failing is still an error
+        with self.assertRaisesRegex(Error, "timed out"):
+            self.app.status()
 
     def test_duplicate_name_on_either_server_is_refused(self):
         self.agent()

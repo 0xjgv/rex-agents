@@ -84,6 +84,8 @@ def main(argv=None):
             return int(bool(result["uncertain"]))
         elif args.command == "status":
             result = app.status(every=True) if args.all else app.status()
+            print(json.dumps(result, indent=2))
+            return int("unreachable" in result)
         elif args.command == "wait":
             result = app.wait(args.name)
         elif args.command in ("install", "uninstall"):

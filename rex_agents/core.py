@@ -260,6 +260,14 @@ class Integration:
         """The Rex server the worker's record places it on, or None for the driver's own."""
         return (read(self.record(me, name)) or {}).get("host")
 
+    def hosts(self, me=None):
+        """None for the driver's own Rex server, then each other server the records of owner me, or all records, name."""
+        found = set()
+        for path in self.state.glob(f"{me or '*'}/*.json"):
+            with contextlib.suppress(Error):
+                found.add((read(path) or {}).get("host"))
+        return [None, *sorted(found - {None})]
+
     def reason(self, *args, identity, stdin=None):
         engine = os.environ.get("REX_AGENTS_REASON") or str(Path.home()/".reason/bin/reason-network")
         if not os.access(engine, os.X_OK):
@@ -714,18 +722,32 @@ class Integration:
         return self.launch(name, task=task, resume=data["id"], **flags)
 
     def status(self, every=False):
-        """The caller's live workers, oldest first. A worker with no row has no pane: it ended or was closed.
+        """The caller's live workers on the driver's Rex server, then on each server its records name, oldest first on
+        each. A worker with no row has no pane: it ended or was closed. Other servers that do not answer are listed
+        under unreachable.
 
-        With every, all live workers in every session, whoever launched them, each with its owner."""
-        if every:
-            return dict(workers=[dict(name=w[1], owner=w[0], session=b["session"], block=b["block_id"])
-                                 for b in self.panes() if (w := parse(b.get("label")))])
-        identity = native_identity()
-        with contextlib.suppress(Error):
-            self.where(identity)
-        me = owner(identity)
-        return dict(workers=[dict(name=w[1], session=b["session"], block=b["block_id"])
-                             for b in self.panes() if (w := parse(b.get("label"))) and w[0] == me])
+        With every, all live workers in every session, whoever launched them, each with its owner, on the servers any
+        record names."""
+        me = None
+        if not every:
+            identity = native_identity()
+            with contextlib.suppress(Error):
+                self.where(identity)
+            me = owner(identity)
+        workers, unreachable = [], []
+        for host in self.hosts(me):
+            try:
+                panes = self.on(host).panes()
+            except Error as exc:
+                if host is None:
+                    raise
+                unreachable.append(dict(host=host, error=str(exc)))
+                continue
+            for b in panes:
+                if (w := parse(b.get("label"))) and (every or w[0] == me):
+                    row = dict(name=w[1], **({"owner": w[0]} if every else {}), session=b["session"], block=b["block_id"])
+                    workers.append(dict(row, host=host) if host else row)
+        return dict(workers=workers, **({"unreachable": unreachable} if unreachable else {}))
 
     def wait(self, name):
         """Block until the caller's worker ends, then say how. Rex streams the end, so nothing polls."""
