@@ -1554,6 +1554,15 @@ class HookTests(Base):
         self.app.hook("claude-code", "SessionStart", {"session_id": "s1"})
         self.assertEqual(self.locator(), dict(server="unix:s", session="session:a", block=self.app.block))
 
+    def test_session_start_finds_its_session_when_rex_sets_only_the_block(self):
+        self.app.session = None
+        context = self.app.hook("claude-code", "SessionStart", {"session_id": "s1"})["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("rex session rename", context)
+        self.assertEqual(self.locator(), dict(server="unix:s", session="session:a", block=self.app.block))
+        self.app.session = None
+        self.assertEqual(self.app.hook("claude-code", "PreToolUse", {"session_id": "s1", "tool_name": "AskUserQuestion"})
+                         ["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_session_start_tells_workers_to_keep_session_name(self):
         for kind, label in (("codex", "rex-agents:feedfacefeedface:helper"), ("claude-code", "rex-agents:-:helper")):
             self.app.sessions["session:a"][-1]["label"] = label

@@ -289,9 +289,15 @@ class Integration:
         # The other harness's children inherit the pane's Rex context, but do not own its pane.
         if (kind == "codex" and os.environ.get("CLAUDECODE")) or (kind == "claude-code" and os.environ.get("CODEX_THREAD_ID")):
             return
-        location = dict(server=self.server, session=self.session, block=self.block)
-        if not all(location.values()):
+        if not self.block:
             return
+        if not self.session:
+            # Rex 0.1.0-preview.23 and .25 give a pane REX_BLOCK but no REX_SESSION, and .25 no REX_SERVER either.
+            try:
+                self.session = next(b["session"] for b in self.panes() if b["block_id"] == self.block)
+            except (Error, StopIteration, LookupError, TypeError):
+                return
+        location = dict(server=self.server, session=self.session, block=self.block)
         if event == "SessionStart":
             # A native subagent shares its parent's session and pane; only its blocking prompts matter.
             if payload.get("agent_id"):
