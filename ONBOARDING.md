@@ -37,7 +37,7 @@ rex-agents launch --name reviewer --cwd /Users/juan/Code/rex-agents \
 
 Grouped panes run left to right in launch order. Each row has the same height, and each pane takes an equal share of its row. Up to three workers share one row. Four form a 2×2 grid, five form rows of 3+2, and six form 3+3. Seven, eight, and nine form 3+2+2, 3+3+2, and 3+3+3. A surviving worker can anchor later launches after the first exits. Group launches, cleanup, and a running worker wait reflow the remaining panes. A direct close in Rex without a running wait leaves its native layout until the next group operation.
 
-The result returns the session ID, pane IDs, the pane label, and `registration: pending`. The worker is ready when it messages you. A new Codex installation may first show its hook trust dialog.
+The result returns the session ID, pane IDs, the pane label, and `registration: pending`. The worker is ready when it messages you.
 
 With no placement option, workers open in the driver's tab, in balanced columns of up to three on its right, and the driver keeps its full height. One column takes the right third. Two or more columns share the right half, all the same width. Each new worker goes to the shortest column, leftmost on a tie, and rows in a column stay equal. When every column holds three, the next worker opens a new column, and the last column's lowest worker moves above it: 3 workers sit in one column, 4 sit 2+2, 6 sit 3+3, and 7 sit 3+2+2. A worker that has focus is never moved. Placement reads the live layout. When a worker closes, Rex gives its space to a neighbor and nothing rebalances, so sizes can end up uneven. When the last worker closes, the driver regains the full width. Workers in other tabs or sessions, such as a workers session from an earlier version, do not affect placement. Pane labels (`rex-agents:<owner>:<name>`) remain the authoritative record. Human launches follow the same rule. Launches never take focus. Workers share the driver's session, so the skill tells them to leave its name alone, and the `SessionStart` hook tells them again, since Rex's own hook asks every agent to name the session. `cleanup` kills a session only if it emptied it.
 
@@ -147,11 +147,11 @@ Install adds CLI and skill symlinks into this checkout and its own hook entries.
 
 **`Launch outcome uncertain`:** Rex may have created the pane. Look for its label with `rex block ls --json`. A retry refuses while the labeled pane exists. If the split timed out locally, Rex may still be creating the pane, so wait a few seconds and check again before retrying.
 
-Launch trusts the worker's directory before opening its pane. Codex gets an invocation-only config override; Claude records `hasTrustDialogAccepted` in `~/.claude.json`.
+Launch trusts the worker's directory before opening its pane. Codex gets an invocation-only config override; Claude records `hasTrustDialogAccepted` in `~/.claude.json`. A Codex worker also starts with `--dangerously-bypass-hook-trust`, so its hooks run without the review dialog, including a `.codex/hooks.json` checked into the directory. Launch a worker only where you would trust those hooks.
 
 **A worker on another host ended at once:** `wait` shows its exit code. 2 means `rex-agents _exec` refused to start it, because the directory, the Claude config dir, or the harness is missing on that host. 127 means that host's shell found no `rex-agents`. The error message went to the pane, which closed.
 
-**A worker seems stuck:** it may wait on hook trust, login, or a prompt. Select its pane and look.
+**A worker seems stuck:** it may wait on login or a prompt. Select its pane and look.
 
 ## Remove
 

@@ -303,7 +303,7 @@ class LaunchTests(Base):
         self.launch("w1", model="gpt-6.1-sol", effort="high")
         self.assertEqual(self.argv(self.app.splits()[0]),
                          ["/bin/agent", "--no-daemon", "-c",
-                          f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}',
+                          f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}', "--dangerously-bypass-hook-trust",
                           "-m", "gpt-6.1-sol", "-c", 'model_reasoning_effort="high"'])
 
     def test_permission_mode_reaches_claude_only(self):
@@ -359,7 +359,7 @@ class LaunchTests(Base):
     def test_env_prefixes_codex_argv_and_sets_tool_shells(self):
         self.agent()
         trust = ["-c", f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}']
-        base = ["/bin/agent", "--no-daemon", *trust, "-m", "gpt-6.1-sol"]
+        base = ["/bin/agent", "--no-daemon", *trust, "--dangerously-bypass-hook-trust", "-m", "gpt-6.1-sol"]
         for i, (env, prefix, sets) in enumerate((
                 (None, [], []), (["A=1"], ["/usr/bin/env", "A=1"], ["-c", 'shell_environment_policy.set.A="1"']),
                 (["LEDGER_DIR=/a b/c", "LEDGER_AS=x=y"], ["/usr/bin/env", "LEDGER_DIR=/a b/c", "LEDGER_AS=x=y"],
@@ -470,7 +470,8 @@ class LaunchTests(Base):
                 cli.main(argv)
             self.assertEqual(cli.main([*argv, "--model", "gpt-6-astra"]), 0)
         self.assertEqual(self.argv(self.app.splits()[0]), ["/bin/agent", "--no-daemon", "-c",
-                         f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}', "-m", "gpt-6-astra"])
+                         f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}',
+                         "--dangerously-bypass-hook-trust", "-m", "gpt-6-astra"])
 
     def test_cli_launch_appends_the_file_to_the_system_prompt(self):
         self.agent()
@@ -755,7 +756,8 @@ class LaunchTests(Base):
         self.agent()
         env = ["LEDGER_DIR=/l d", "LEDGER_AS=t1"]
         argv = ["/usr/bin/env", *env, "/bin/agent", "--no-daemon", "-c",
-                f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}', "-m", "gpt-6.1-sol",
+                f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}',
+                "--dangerously-bypass-hook-trust", "-m", "gpt-6.1-sol",
                 "-c", 'shell_environment_policy.set.LEDGER_DIR="/l d"', "-c", 'shell_environment_policy.set.LEDGER_AS="t1"']
         for name, kw, method in (("t1", dict(new_session=True), "session.create"), ("t2", dict(tab=True), "session.new_window"),
                                  ("h1", dict(beside="t1"), "session.new_split"), ("w1", {}, "session.new_split")):
@@ -1264,6 +1266,7 @@ class ResumeTests(Base):
         self.app.resume("w1", task="go on")
         argv = self.argv(self.app.splits()[-1])
         self.assertEqual(argv[:3], ["/bin/agent", "resume", "--no-daemon"])
+        self.assertEqual(argv[5], "--dangerously-bypass-hook-trust")
         self.assertEqual(argv[-3:], ["--", "cx-2", "go on"])
 
     def test_claude_record_follows_a_cleared_conversation(self):
@@ -1319,7 +1322,8 @@ class ExecTests(Base):
         self.assertFalse((self.home/".claude.json").exists())
 
     def test_codex_gets_the_trust_a_local_launch_passes(self):
-        argv = ["/usr/bin/env", "R=/r", "codex", "resume", "--no-daemon", "-m", "gpt-6.1-sol", "--", "cx-1", "go"]
+        argv = ["/usr/bin/env", "R=/r", "codex", "resume", "--no-daemon", "--dangerously-bypass-hook-trust", "-m", "gpt-6.1-sol",
+                "--", "cx-1", "go"]
         code, execv, chdir, err = self.exec(self.cwd, *argv)
         self.assertEqual((code, err, chdir), (0, "", self.cwd.resolve()))
         self.assertEqual(execv, ("/usr/bin/env", [
@@ -1373,7 +1377,7 @@ class HostTests(Base):
         self.app.launch("w2", "rel/dir", "gpt-6.1-sol", host="mini")
         command = self.block(self.app.requests[-1])["options"]["command"]
         self.assertEqual(command[:4], ["rex-agents", "_exec", str(Path("rel/dir").absolute()), "--"])
-        self.assertEqual(command[6:], ["codex", "--no-daemon", "-m", "gpt-6.1-sol"])
+        self.assertEqual(command[6:], ["codex", "--no-daemon", "--dangerously-bypass-hook-trust", "-m", "gpt-6.1-sol"])
 
     def test_trampoline_execs_what_a_local_launch_runs(self):
         self.agent()

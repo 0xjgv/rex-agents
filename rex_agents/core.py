@@ -581,6 +581,8 @@ class Integration:
         if kind == "codex":
             if host is None:  # elsewhere the trampoline adds it, for the directory it resolves there
                 argv += codex_trust(directory)
+            # A hook Codex has not seen at this path stops an unattended worker at its "Hooks need review" dialog.
+            argv.append("--dangerously-bypass-hook-trust")
         else:
             # A worker that prompts for permissions holds a bypass-mode driver's SendMessage until it accepts them,
             # so the caller's --settings cannot turn that off.
