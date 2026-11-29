@@ -350,8 +350,9 @@ class Integration:
                     stdin=f"{worker[1]} is waiting in its Rex pane: {detail}")
 
     def where(self, identity, *, required=True):
-        """Fill the driver's pane from its SessionStart locator when the shell lacks Rex context."""
-        if self.session and self.block:
+        """Fill the driver's pane from its SessionStart locator when the shell lacks Rex context. The block is enough:
+        callers find its session in the block listing, and current Rex sets no REX_SESSION."""
+        if self.block:
             return
         location = read(self.locator(identity), None) if identity else None
         if not location:

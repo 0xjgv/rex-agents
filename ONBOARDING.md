@@ -118,7 +118,7 @@ No Stop or SessionEnd hook runs cleanup. A driver crash leaves panes for manual 
 
 The pane label is the only worker record: `rex-agents:<owner>:<name>`. The owner is the first 16 hex characters of `sha256("kind:native_id")` for an agent driver, or `-` for a human. The native ID comes from `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`. Rex keeps labels through title changes, and a pane closes when its process exits. So the label tells launch which names are taken and whether the driver is itself a worker. It tells cleanup which panes it may close.
 
-Claude shells carry `REX_SESSION` and `REX_BLOCK`. Codex tool shells do not, even with `--no-daemon`. The `SessionStart` hook records each conversation's pane in `~/.cache/rex-agents/sessions/<owner>.json`, and launch and cleanup fall back to it. A driver outside Rex can launch with `--group NAME`, `--new-session`, or `--with WORKER`. Placement relative to the driver requires a pane. If the hook has not run (for example, Codex hooks are not trusted), pass the pane explicitly:
+Claude shells carry `REX_BLOCK`; current Rex (0.1.0-preview.23 and .25) sets no `REX_SESSION`, and the block is enough. Codex tool shells carry neither, even with `--no-daemon`. The `SessionStart` hook records each conversation's pane in `~/.cache/rex-agents/sessions/<owner>.json`, and launch and cleanup fall back to it. A driver outside Rex can launch with `--group NAME`, `--new-session`, or `--with WORKER`. Placement relative to the driver requires a pane. If the hook has not run (for example, Codex hooks are not trusted), pass the pane explicitly:
 
 ```sh
 rex-agents --session SESSION_ID --block BLOCK_ID launch \

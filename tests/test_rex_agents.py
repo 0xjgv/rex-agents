@@ -291,6 +291,13 @@ class LaunchTests(Base):
         self.assertEqual(result["session_id"], "session:a")
         self.assertEqual(result["registration"], "pending")
 
+    def test_launch_beside_the_driver_needs_only_its_block(self):
+        # Current Rex sets REX_BLOCK but no REX_SESSION, and this driver's hook has written no locator yet.
+        self.agent()
+        self.app.session = None
+        self.launch("w1")
+        self.assertEqual(self.placed(), (self.driver, "horizontal", 2 / 3))
+
     def test_gpt_model_runs_codex(self):
         self.agent()
         self.launch("w1", model="gpt-6.1-sol", effort="high")

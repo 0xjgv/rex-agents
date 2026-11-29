@@ -93,6 +93,6 @@ Save what must outlive the panes, then run `rex-agents cleanup` before your fina
 
 - A worker's Reason `ask_user`, or a Claude worker's AskUserQuestion, is refused by a hook that tells it to message you. A subagent's `ask_user` is refused too, and the subagent returns the question to its worker. Codex `request_user_input` has no hook; only the task's rules stop it.
 - A worker blocked on a permission prompt pops up a Reason notification to the human. The prompt still waits in its pane.
-- `No Rex pane known for this conversation`: use `--group NAME`, `--new-session`, or `--with WORKER` for placement from outside Rex. For placement relative to your own pane, pass `--session` and `--block` as top-level options, before the subcommand: `rex-agents --session "$REX_SESSION" --block "$REX_BLOCK" launch …`. After `launch` they are rejected as unrecognized arguments.
+- `No Rex pane known for this conversation`: use `--group NAME`, `--new-session`, or `--with WORKER` for placement from outside Rex. For placement relative to your own pane, pass `--block` as a top-level option, before the subcommand: `rex-agents --block "$REX_BLOCK" launch …`. After `launch` they are rejected as unrecognized arguments.
 - `Owned workers cannot launch nested workers`: you are a worker. Message your driver instead.
 - A worker on another host ended at once with `exit_code` 2. Its directory, Claude config dir, or harness is missing on that host. 127 means that host's shell found no `rex-agents`.

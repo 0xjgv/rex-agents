@@ -389,6 +389,7 @@ Live, driver on this MacBook (Rex 0.1.0-preview.23, Claude Code 2.1.332), the br
 - On `air`, which has no `~/.claude-work`, the default launch failed with `rex-agents: Claude config directory does not exist on this host`. Before the quick-exit threshold, the pane closed first and `wait` said `gone`. With `quick_exit_threshold_ms` 15000, `wait` gave `exit_code` 2 and the pane kept the error; launch to exit took 1.6 s. With `--env CLAUDE_CONFIG_DIR=/Users/juan/.claude`, Claude started in `~/Code/rex-agents` on air and stopped at Claude Code's first-run theme picker: air's Claude Code was never set up.
 - Air's interactive shell found `rex-agents` and `claude`; its non-interactive login PATH lacks `~/.local/bin`.
 - The worker's pane on mini carried `REX_BLOCK` only, no `REX_SESSION` or `REX_SERVER`, so its hooks returned early. With the hook fix, the remote worker's `AskUserQuestion` was denied with `RELAY` and mini wrote its locator.
+- On this Mac, `launch` beside the driver from a Claude driver with `REX_BLOCK` but no `REX_SESSION` and no locator: main refused with `No Rex pane known for this conversation; pass --session and --block`; the branch split the driver's pane and `cleanup` closed the worker.
 - `cleanup` with no name closed five workers on two hosts (`closed`, none `uncertain`) and left no `xh-*` session on either. A local `--new-session` launch from the branch answered `LOCAL-OK` and cleaned up.
 
 Not verified:
@@ -397,4 +398,4 @@ Not verified:
 - How a dropped connection ends a long remote `wait`.
 - Reason messages between a driver and a worker on different machines, and permission-prompt notifications from a remote worker.
 
-The suite has 120 tests.
+The suite has 121 tests.
