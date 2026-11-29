@@ -262,10 +262,7 @@ class Integration:
 
     def hosts(self, me=None):
         """None for the driver's own Rex server, then each other server the records of owner me, or all records, name."""
-        found = set()
-        for path in self.state.glob(f"{me or '*'}/*.json"):
-            with contextlib.suppress(Error):
-                found.add((read(path) or {}).get("host"))
+        found = {(read(path) or {}).get("host") for path in self.state.glob(f"{me or '*'}/*.json")}
         return [None, *sorted(found - {None})]
 
     def reason(self, *args, identity, stdin=None):
