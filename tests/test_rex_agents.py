@@ -1450,6 +1450,70 @@ class HostTests(Base):
         with self.assertRaisesRegex(Error, "timed out"):
             self.app.status()
 
+    def test_wait_follows_the_record_to_the_workers_host(self):
+        self.agent()
+        w1 = self.launch("w1", host="mini")
+        block = w1["block_ids"][0]
+        self.app.ends[block] = (2, '{"exit_code":2,"error":"exit status 2"}\n')  # a trampoline that failed
+        self.assertEqual(self.app.wait("w1"), dict(name="w1", session=w1["session_id"], block=block, host="mini",
+                                                   ended={"exit_code": 2, "error": "exit status 2"}))
+        self.assertEqual(self.app.wait("w1"), dict(name="w1", gone=True))
+        g = [self.launch(f"g{n}", group="team", host="mini")["block_ids"][0] for n in range(1, 5)]
+        self.app.ends[g[1]] = (0, '{"exit_code":0}')
+        self.assertEqual(self.app.wait("g2")["ended"], {"exit_code": 0})
+        session = self.app.servers["mini"].sessions
+        self.assertEqual(shape(self.app.servers["mini"].layouts[next(s for s in session if session[s])]),
+                         ("horizontal", g[0], ("horizontal", g[2], g[3])))  # the grid reflows there
+
+    def test_cleanup_closes_workers_on_every_recorded_host(self):
+        self.agent()
+        w0, w1 = self.launch("w0"), self.launch("w1", host="mini")
+        w2 = self.launch("w2", host="air")
+        self.app.offline.add("air")
+        self.assertEqual(self.app.cleanup(), dict(closed=[
+            dict(name="w0", session="session:a", block=w0["block_ids"][0]),
+            dict(name="w1", session=w1["session_id"], block=w1["block_ids"][0], host="mini")], gone=[],
+            uncertain=[dict(error="Rex panes unavailable: rex: timed out", host="air")]))
+        self.assertEqual((self.app.servers["mini"].sessions, list(self.app.sessions)), ({}, ["session:a"]))
+        self.app.offline.clear()
+        self.assertEqual(self.app.cleanup(name="w2")["closed"],
+                         [dict(name="w2", session=w2["session_id"], block=w2["block_ids"][0], host="air")])
+        self.assertEqual(self.app.servers["air"].sessions, {})
+        # A worker that ended on its own left its session on mini, empty; cleanup --name kills it there.
+        self.app.on("mini").drop(self.launch("w3", host="mini")["block_ids"][0])
+        self.assertEqual(self.app.cleanup(name="w3"), dict(closed=[], gone=[dict(name="w3", host="mini")], uncertain=[]))
+        self.assertEqual(self.app.servers["mini"].sessions, {})
+
+    def test_resume_reopens_the_worker_on_its_host(self):
+        self.agent()
+        first = self.launch("w1", host="mini", task="first")
+        self.app.on("mini").drop(first["block_ids"][0])
+        again = self.app.resume("w1", task="again")
+        self.assertEqual((self.app.calls[-1], again["session_id"], again["host"]),
+                         (("api", "call", "session.new_window", "-"), first["session_id"], "mini"))
+        command = self.block(self.app.requests[-1])["options"]["command"]
+        self.assertEqual(command[:4], ["rex-agents", "_exec", str(self.cwd), "--"])
+        self.assertEqual(command[6:11], ["claude", "--name", "w1", "--resume", SID])
+        self.assertEqual(command[-2:], ["--", "again"])
+        # A Codex worker's hook runs on its host, so its record here never learns the conversation ID.
+        self.launch("cx", model="gpt-6.1-sol", host="mini")
+        with self.assertRaisesRegex(Error, "ran on mini"):
+            self.app.resume("cx")
+
+    def test_resume_beside_looks_for_the_anchor_on_the_workers_host(self):
+        self.agent()
+        lead = self.launch("lead", host="mini")
+        helper = self.launch("helper", beside="lead", host="mini")
+        self.app.on("mini").drop(helper["block_ids"][0])
+        self.app.resume("helper")
+        self.assertEqual(self.app.requests[-1]["anchor_id"], lead["block_ids"][0])
+        # A lead that now runs on the driver's server is no anchor on mini: helper gets a session of its own there.
+        self.app.cleanup()
+        self.launch("lead")
+        self.app.resume("helper")
+        self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
+        self.assertIn("helper", self.app.servers["mini"].names.values())
+
     def test_duplicate_name_on_either_server_is_refused(self):
         self.agent()
         self.app.add("session:a", "rex-agents:feedfacefeedface:w1")

@@ -714,10 +714,14 @@ class Integration:
             names = sorted(p.stem for p in (self.state/me).glob("*.json"))
             raise Error(f"No record for worker {name} at {path}; yours: {', '.join(names) or 'none'}")
         if not data.get("id"):
+            if data.get("host"):
+                raise Error(f"Worker {name} ran on {data['host']}, whose SessionStart hook cannot write its conversation "
+                            f"ID to {path} on this machine; launch it again instead")
             raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
         flags = {k: data.get(k) for k in RECORDED}
-        # A --with anchor that has ended falls back to the default placement.
-        if flags["beside"] and not any(w["name"] == flags["beside"] for w in self.status()["workers"]):
+        # A --with anchor that has ended, or that runs on another server now, falls back to the default placement.
+        if flags["beside"] and not any(w["name"] == flags["beside"] and w.get("host") == flags["host"]
+                                       for w in self.status()["workers"]):
             flags["beside"] = None
         return self.launch(name, task=task, resume=data["id"], **flags)
 
@@ -755,13 +759,15 @@ class Integration:
         with contextlib.suppress(Error):
             self.where(identity)
         me = owner(identity)
-        original = next((b for b in self.panes() if parse(b.get("label")) == (me, name)), None)
+        host = self.host_of(me, name)
+        target = self.on(host)
+        original = next((b for b in target.panes() if parse(b.get("label")) == (me, name)), None)
         gone = dict(name=name, gone=True)
         if not original:
             return gone
-        pane = dict(name=name, session=original["session"], block=original["block_id"])
+        pane = dict(name=name, session=original["session"], block=original["block_id"], **({"host": host} if host else {}))
         try:
-            ended = self.rex("wait", pane["block"], "-s", pane["session"], "--json", timeout=None)
+            ended = target.rex("wait", pane["block"], "-s", pane["session"], "--json", timeout=None)
         except CommandError as exc:
             # Rex exits with the program's own status. Only its JSON payload proves the pane ended.
             if not (ended := exc.stdout).strip():
@@ -771,13 +777,15 @@ class Integration:
         if original.get("label", "").endswith(":group"):
             with self.lock():
                 try:
-                    self.reflow_group(pane["session"], original["window_id"], me)
+                    target.reflow_group(pane["session"], original["window_id"], me)
                 except CommandError as exc:
                     if not re.search(NOT_FOUND, str(exc)):
                         raise
         return dict(pane, ended=decode(ended))
 
     def cleanup(self, name=None):
+        """Close the caller's workers, or the one named, on the driver's Rex server and on each server its records
+        name; with a name, only on the server that worker's record names."""
         identity = native_identity()
         if not identity:
             raise Error("No native agent identity. Run cleanup from the driver conversation.")
@@ -787,54 +795,62 @@ class Integration:
         own = self.own(identity)
         result = dict(closed=[], gone=[], uncertain=[])
         with self.lock():
+            for host in [self.host_of(me, name)] if name else self.hosts(me):
+                for key, items in self.on(host).sweep(me, name, own).items():
+                    result[key] += [dict(item, host=host) if host else item for item in items]
+        return result
+
+    def sweep(self, me, name, own):
+        """Close owner me's panes, or the one named, on this Integration's Rex server, never one of own."""
+        result = dict(closed=[], gone=[], uncertain=[])
+        try:
+            rows = self.panes()
+            owned = [(b, w) for b in rows if (w := parse(b.get("label"))) and w[0] == me and name in (None, w[1])]
+        except Error as exc:
+            result["uncertain"].append(dict(error=f"Rex panes unavailable: {exc}"))
+            return result
+        if name and not owned:
+            result["gone"].append(dict(name=name))
+            # A worker that ended on its own left its --new-session session behind, empty. Killing it loses nothing.
+            with contextlib.suppress(Error):
+                held = {b["session"] for b in rows}
+                for session in decode(self.rex("ls", "--json")).get("sessions", []):
+                    if session.get("label") == name and session["session_id"] not in held:
+                        self.rex("session", "kill", session["session_id"])
+            return result
+        for pane, worker in owned:
+            item = dict(name=worker[1], session=pane["session"], block=pane["block_id"])
+            if pane["block_id"] in own:
+                result["uncertain"].append(dict(item, error="Refusing to close the driver's own pane"))
+                continue
             try:
-                rows = self.panes()
-                owned = [(b, w) for b in rows if (w := parse(b.get("label"))) and w[0] == me and name in (None, w[1])]
+                self.rex("block", "close", "-s", pane["session"], pane["block_id"])
+                result["closed"].append(item)
+            except CommandError as exc:
+                gone = re.search(NOT_FOUND, str(exc))
+                result["gone" if gone else "uncertain"].append(item if gone else dict(item, error=str(exc)))
             except Error as exc:
-                result["uncertain"].append(dict(error=f"Rex panes unavailable: {exc}"))
-                return result
-            if name and not owned:
-                result["gone"].append(dict(name=name))
-                # A worker that ended on its own left its --new-session session behind, empty. Killing it loses nothing.
-                with contextlib.suppress(Error):
-                    held = {b["session"] for b in rows}
-                    for session in decode(self.rex("ls", "--json")).get("sessions", []):
-                        if session.get("label") == name and session["session_id"] not in held:
-                            self.rex("session", "kill", session["session_id"])
-                return result
-            for pane, worker in owned:
-                item = dict(name=worker[1], session=pane["session"], block=pane["block_id"])
-                if pane["block_id"] in own:
-                    result["uncertain"].append(dict(item, error="Refusing to close the driver's own pane"))
-                    continue
+                result["uncertain"].append(dict(item, error=str(exc)))
+        # A close request alone does not prove the pane went away.
+        try:
+            rows, error = self.panes(), "Pane still present after close"
+        except Error as exc:
+            rows, error = None, f"Pane absence unconfirmed: {exc}"
+        for item in list(result["closed"]):
+            if rows is None or item["block"] in {b["block_id"] for b in rows}:
+                result["closed"].remove(item)
+                result["uncertain"].append(dict(item, error=error))
+        if rows is not None:
+            changed = {(b["session"], b["window_id"]) for b, _ in owned}
+            for session, window in changed:
                 try:
-                    self.rex("block", "close", "-s", pane["session"], pane["block_id"])
-                    result["closed"].append(item)
-                except CommandError as exc:
-                    gone = re.search(NOT_FOUND, str(exc))
-                    result["gone" if gone else "uncertain"].append(item if gone else dict(item, error=str(exc)))
+                    self.reflow_group(session, window, me)
                 except Error as exc:
-                    result["uncertain"].append(dict(item, error=str(exc)))
-            # A close request alone does not prove the pane went away.
-            try:
-                rows, error = self.panes(), "Pane still present after close"
-            except Error as exc:
-                rows, error = None, f"Pane absence unconfirmed: {exc}"
-            for item in list(result["closed"]):
-                if rows is None or item["block"] in {b["block_id"] for b in rows}:
-                    result["closed"].remove(item)
-                    result["uncertain"].append(dict(item, error=error))
-            if rows is not None:
-                changed = {(b["session"], b["window_id"]) for b, _ in owned}
-                for session, window in changed:
-                    try:
-                        self.reflow_group(session, window, me)
-                    except Error as exc:
-                        result["uncertain"].append(dict(session=session, error=f"Grid reflow failed: {exc}"))
-            # A session outlives its last pane; close the ones this cleanup emptied.
-            emptied = set() if rows is None else {i["session"] for i in result["closed"] + result["gone"]} - {
-                b["session"] for b in rows}
-            for session in emptied:
-                with contextlib.suppress(Error):
-                    self.rex("session", "kill", session)
+                    result["uncertain"].append(dict(session=session, error=f"Grid reflow failed: {exc}"))
+        # A session outlives its last pane; close the ones this cleanup emptied.
+        emptied = set() if rows is None else {i["session"] for i in result["closed"] + result["gone"]} - {
+            b["session"] for b in rows}
+        for session in emptied:
+            with contextlib.suppress(Error):
+                self.rex("session", "kill", session)
         return result
