@@ -114,6 +114,19 @@ def read(path, default=None):
         raise Error(f"Cannot read {path}: {exc}") from exc
 
 
+@contextlib.contextmanager
+def locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(path, "a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def record_lock(record):
+    """Held by each read-modify-write of a worker record: resume saving a placement, the hook saving an ID."""
+    return locked(record.with_name(record.name + ".lock"))
+
+
 def working_directory(cwd):
     directory = Path(cwd).expanduser().resolve()
     if not directory.is_dir():
@@ -320,8 +333,9 @@ class Integration:
                     # learns each here. The hook stays quiet: a failed write leaves resume without an ID.
                     with contextlib.suppress(Error, OSError):
                         record = Path(os.environ[RECORD]) if RECORD in os.environ else self.record(*worker)
-                        if (data := read(record)) and kind.startswith(str(data.get("kind"))):
-                            atomic(record, dict(data, id=native_id))
+                        with record_lock(record):
+                            if (data := read(record)) and kind.startswith(str(data.get("kind"))):
+                                atomic(record, dict(data, id=native_id))
                     context = KEEP_NAME if worker[0] == HUMAN else f"{KEEP_NAME}\n\n{OWNER}"
                     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
             return
@@ -593,9 +607,7 @@ class Integration:
 
     @contextlib.contextmanager
     def lock(self):
-        self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.cache/"launch.lock", "a") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        with locked(self.cache/"launch.lock"):
             yield
 
     def launch(self, name, cwd, model, task=None, effort=None, tab=False, beside=None, new_session=False,
@@ -831,7 +843,9 @@ class Integration:
             raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
         flags = {k: data.get(k) for k in RECORDED}
         placement = dict(tab=tab, beside=beside, new_session=new_session, group=None)
-        if tab or beside or new_session:
+        # An explicit empty label still counts as given, so launch refuses it.
+        placed = tab or beside is not None or new_session is not False
+        if placed:
             flags.update(placement)
         # A recorded --with anchor that has ended, or that runs on another server now, gives way to the record's
         # session label; the default placement would be the caller's own tab.
@@ -842,9 +856,14 @@ class Integration:
                             f"--with WORKER, --new-session [LABEL], or --tab")
             flags["beside"] = None
         result = self.launch(name, task=task, resume=data["id"], **flags)
-        if (tab or beside or new_session):
+        if placed:
             # Only now, so a failed resume leaves the last real placement; reread to keep the hook's conversation ID.
-            atomic(path, dict(read(path) or data, **placement))
+            try:
+                with record_lock(path):
+                    atomic(path, dict(read(path) or data, **placement))
+            except OSError as exc:
+                raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its record "
+                            f"at {path} keeps the old placement: {exc}") from exc
         return result
 
     def status(self, every=False):

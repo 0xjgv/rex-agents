@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import threading
 import unittest
 import uuid
 from unittest import mock
@@ -1380,6 +1381,36 @@ class ResumeTests(Base):
         with self.assertRaisesRegex(Error, "--tab opens a tab in your own session"):
             self.app.resume("w1", tab=True)
         self.assertEqual(self.record("w1"), record)
+
+    def test_resume_refuses_an_empty_session_label(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        record, requests = self.record("w1"), len(self.app.requests)
+        with self.assertRaisesRegex(Error, "Session label"):
+            self.app.resume("w1", new_session="")
+        self.assertEqual((self.record("w1"), len(self.app.requests)), (record, requests))
+
+    def test_resume_that_cannot_save_its_placement_names_the_running_worker(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        with mock.patch.object(core, "atomic", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(Error, "w1 resumed in session:n.*block:.*disk full"):
+                self.app.resume("w1", new_session="play")
+
+    def test_session_start_waits_for_a_resume_saving_its_placement(self):
+        self.agent()
+        block = self.launch("w1")["block_ids"][0]
+        lock = core.record_lock(self.app.record(ME, "w1"))
+        self.app.block, driver = block, self.app.block
+        with lock:
+            hook = threading.Thread(target=self.app.hook, args=("claude-code", "SessionStart", {"session_id": "new"}))
+            hook.start()
+            hook.join(0.3)
+            self.assertTrue(hook.is_alive())
+            self.assertEqual(self.record("w1")["id"], SID)
+        hook.join(5)
+        self.app.block = driver
+        self.assertEqual(self.record("w1")["id"], "new")
 
     def test_cli_resume_takes_one_placement(self):
         self.agent()
