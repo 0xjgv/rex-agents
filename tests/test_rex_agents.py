@@ -1457,12 +1457,12 @@ class ResumeTests(Base):
             with self.assertRaisesRegex(Error, "w1 resumed in session:.*keeps the old placement"):
                 self.app.resume("w1", new_session="play")
 
-    def test_resume_beside_an_anchor_on_an_unreachable_host_says_so(self):
+    def test_resume_beside_an_anchor_on_an_unreachable_host_reports_the_rex_error(self):
         self.agent()
         self.launch("lead", host="mini")
         self.app.on("mini").drop(self.launch("helper", beside="lead", host="mini")["block_ids"][0])
         self.app.offline.add("mini")
-        with self.assertRaisesRegex(Error, "mini does not answer"):
+        with self.assertRaisesRegex(Error, "rex: timed out"):
             self.app.resume("helper")
 
     def test_session_start_leaves_no_lock_where_no_record_is(self):
@@ -1474,6 +1474,23 @@ class ResumeTests(Base):
         self.app.block = block
         self.app.hook("claude-code", "SessionStart", {"session_id": "new"})
         self.assertEqual(list(record.parent.iterdir()), [])
+
+    def test_resume_beside_an_anchor_that_ends_during_the_resume_uses_the_fallback(self):
+        self.agent()
+        lead = self.launch("lead", tab=True)["block_ids"][0]
+        self.app.drop(self.launch("helper", beside="lead")["block_ids"][0])
+        core.atomic(self.app.record(ME, "helper"), dict(self.record("helper"), new_session="play"))
+        status = self.app.status
+
+        def ending():
+            # The lead is alive when resume looks, and gone by the time launch lists the panes.
+            seen = status()
+            self.app.drop(lead)
+            return seen
+
+        with mock.patch.object(self.app, "status", side_effect=ending):
+            self.app.resume("helper")
+        self.assertEqual((self.app.calls[-1], self.app.requests[-1]["label"]), (("api", "call", "session.create", "-"), "play"))
 
     def test_cli_resume_takes_one_placement(self):
         self.agent()

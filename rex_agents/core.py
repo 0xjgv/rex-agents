@@ -63,6 +63,10 @@ class Error(Exception):
     pass
 
 
+class NoAnchor(Error):
+    """launch --with names no pane of the caller's on the target; raised before any Rex change."""
+
+
 class CommandError(Error):
     """The subprocess exited unsuccessfully, rather than timing out locally."""
     stdout = ""  # what it printed before failing: `rex wait` reports a pane's end there
@@ -748,7 +752,7 @@ class Integration:
             if beside:
                 anchor = next((b for b in there if parse(b.get("label")) == (me, beside)), None)
                 if anchor is None:
-                    raise Error(f"No worker {beside} of yours to open beside")
+                    raise NoAnchor(f"No worker {beside} of yours to open beside")
             session = anchor["session"] if anchor else None
             if new_session or group:
                 # A named session is shared, so its new tab may sit beside anyone's panes. Bare --new-session wants a
@@ -843,38 +847,36 @@ class Integration:
         if not re.fullmatch(NAME, name):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
         me = owner(native_identity())
-        data = read(path := self.record(me, name))
-        if not data:
-            names = sorted(p.stem for p in (self.state/me).glob("*.json"))
-            raise Error(f"No record for worker {name} at {path}; yours: {', '.join(names) or 'none'}")
-        if not data.get("id"):
-            if data.get("host"):
-                raise Error(f"Worker {name} ran on {data['host']}, whose SessionStart hook cannot write its conversation "
-                            f"ID to {path} on this machine; launch it again instead")
-            raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
-        flags = {k: data.get(k) for k in RECORDED}
-        placement = dict(tab=tab, beside=beside, new_session=new_session, group=None)
-        # An explicit empty label still counts as given, so launch refuses it.
-        placed = tab or beside is not None or new_session is not False
-        if placed:
-            flags.update(placement)
-        elif flags["beside"]:
-            # A recorded --with anchor that has ended, or that runs on another server now, gives way to the record's
-            # session label; the default placement would be the caller's own tab.
-            live = self.status()
-            if not any(w["name"] == flags["beside"] and w.get("host") == flags["host"] for w in live["workers"]):
-                if any(u["host"] == flags["host"] for u in live.get("unreachable", ())):
-                    raise Error(f"Worker {name} opened beside {flags['beside']} on {flags['host']}, and "
-                                f"{flags['host']} does not answer")
+        # launch.lock, held from reading the record to saving it, keeps another launch or resume of this name out.
+        with self.lock():
+            data = read(path := self.record(me, name))
+            if not data:
+                names = sorted(p.stem for p in (self.state/me).glob("*.json"))
+                raise Error(f"No record for worker {name} at {path}; yours: {', '.join(names) or 'none'}")
+            if not data.get("id"):
+                if data.get("host"):
+                    raise Error(f"Worker {name} ran on {data['host']}, whose SessionStart hook cannot write its "
+                                f"conversation ID to {path} on this machine; launch it again instead")
+                raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
+            flags = {k: data.get(k) for k in RECORDED}
+            placement = dict(tab=tab, beside=beside, new_session=new_session, group=None)
+            # An explicit empty label still counts as given, so launch refuses it.
+            placed = tab or beside is not None or new_session is not False
+            if placed:
+                flags.update(placement)
+            try:
+                result = self.launch(name, task=task, resume=data["id"], **flags)
+            except NoAnchor:
+                # A recorded --with anchor that has ended, or that runs on another server now, gives way to the
+                # record's session label; the default placement would be the caller's own tab.
+                if placed:
+                    raise
                 if not flags["new_session"]:
                     options = "--with WORKER or --new-session [LABEL]" if flags["host"] else \
                         "--with WORKER, --new-session [LABEL], or --tab"
                     raise Error(f"Worker {name} opened beside {flags['beside']}, but {flags['beside']} has ended; "
-                                f"resume it with {options}")
-                flags["beside"] = None
-        # launch.lock, held from the pane opening to the save, keeps another launch or resume of this name out.
-        with self.lock():
-            result = self.launch(name, task=task, resume=data["id"], **flags)
+                                f"resume it with {options}") from None
+                result = self.launch(name, task=task, resume=data["id"], **dict(flags, beside=None))
             if placed:
                 # Only now, so a failed resume leaves the last real placement; reread for the hook's conversation ID.
                 try:
