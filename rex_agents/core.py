@@ -328,8 +328,10 @@ class Integration:
                 return
         location = dict(server=self.server, session=self.session, block=self.block)
         if event == "SessionStart":
-            # A native subagent shares its parent's session and pane; only its blocking prompts matter.
-            if payload.get("agent_id"):
+            # A native subagent shares its parent's session and pane; only its blocking prompts matter. A `claude -p`
+            # or SDK run from a tool shell inherits the pane's REX_BLOCK, and Claude marks it with an sdk-* entrypoint
+            # even when it inherited `cli`. Neither is the pane's own conversation, so neither moves its locator or record.
+            if payload.get("agent_id") or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk-"):
                 return
             # Codex tool shells lose REX_*; launch and cleanup find the pane here instead.
             atomic(self.locator((kind, native_id)), location)

@@ -445,3 +445,25 @@ The suite has 140 tests.
 - The conversation `id` stayed the same in the record throughout. A final `cleanup` closed both and left no `ra-live` session.
 
 Evidence: `.verification/resume-placement-2026-11-30/`. Fixture-only: a failed resume leaving the record, `--tab`, the remote `--tab` refusal, CLI mutual exclusion, a bare resume refusing when its `--with` anchor has ended (or using the record's session label), and `--new-session LABEL` reusing the one labeled session that holds another owner's pane and refusing two; the record lock between resume and the SessionStart hook; an empty label refused; a failed record save or reread naming the running worker; `launch.lock` held from resume's launch to its save; an empty `--with`/`--new-session` refused on any host; an unreachable anchor host failing with Rex's error; an anchor that ends mid-resume still taking the record's label, and a live anchor winning over it; `launch.lock` reentrant only on its own thread; two placements refused by `resume()`; a record deleted mid-resume left deleted. The suite has 157 tests.
+
+## Print-mode children leave the worker's record alone (2026-11-30)
+
+Claude Code `2.1.332`, Rex server `0xjgv-mini-rex`. Raw evidence: `.verification/record-id-children/` (`dumps/*/` hold each SessionStart hook's payload, environment, and process ancestry; `rec-*.json` the record at each step).
+
+Repro, confirmed. A throwaway session held one pane labeled `rex-agents:feedfacefeedface:repro-record-id`, running an interactive Haiku Claude with `--session-id 2bd2ee2d-…` and `REX_AGENTS_RECORD` pointing at a scratch record (no install, no real worker). The installed hook (origin/main `9824998`) ran in it. The worker ran `claude -p` from its Bash tool:
+
+| Step | Record `id` |
+| --- | --- |
+| Start | `2bd2ee2d-…` (pinned) |
+| Child `claude -p 'Reply with the word ok'` | `0470534b-…`, the child's |
+| Worker `/clear` (id restored first) | `3704304f-…`, `source: clear` |
+| Child `claude -p --no-session-persistence …` | `22cdb94e-…`, with no transcript anywhere |
+
+The last row matches the `cos-rsi-phase0` incident: an id with no transcript, so `resume` opens nothing. Each child also wrote a locator under its own id pointing at the worker's pane. The child inherits `REX_BLOCK` and `REX_AGENTS_RECORD`; its hook sees `CLAUDE_CODE_ENTRYPOINT=sdk-cli` and `CLAUDE_CODE_SESSION_ATTENDED=0` (Claude rewrote the `cli` it inherited), while the worker's own hooks, at startup and after `/clear`, see `cli`. The payload gives no other tell: the child's `source` is `startup`, like a Codex worker's first start.
+
+Fix: SessionStart returns before the locator and record when `CLAUDE_CODE_ENTRYPOINT` starts with `sdk-`. Replaying the three recorded hooks (payload and environment) through each checkout's `bin/rex-agents _hook claude-code SessionStart` against the live pane (`replay.py`, `replay-fix.out`):
+
+- origin/main: both children set the record to their own id and write locators; `/clear` sets it.
+- This branch: both children leave the record at `PINNED` and write no locator; `/clear` sets the record to `3704304f-…` and writes its locator.
+
+Not verified: the fixed code ran by replay, not through the installed hook. Codex `codex exec` children in a Codex worker's pane were not tested and may move its record the same way.

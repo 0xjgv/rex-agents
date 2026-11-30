@@ -1287,6 +1287,23 @@ class ResumeTests(Base):
         self.app.block = driver
         self.assertEqual(self.record("w1")["id"], "after-clear")
 
+    def test_claude_print_child_in_a_worker_pane_leaves_record_and_locator_alone(self):
+        self.agent()
+        block = self.launch("w1")["block_ids"][0]
+        pinned = self.record("w1")["id"]
+        self.app.block, driver = block, self.app.block
+        # A `claude -p` run from the worker's Bash tool inherits the pane's REX_BLOCK; Claude marks it sdk-cli.
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+        self.assertIsNone(self.app.hook("claude-code", "SessionStart", {"session_id": "child", "source": "startup"}))
+        self.assertEqual(self.record("w1")["id"], pinned)
+        self.assertIsNone(core.read(self.app.locator(("claude-code", "child"))))
+        # The worker's own /clear still moves the record.
+        os.environ["CLAUDE_CODE_ENTRYPOINT"] = "cli"
+        self.app.hook("claude-code", "SessionStart", {"session_id": "after-clear", "source": "clear"})
+        self.app.block = driver
+        self.assertEqual(self.record("w1")["id"], "after-clear")
+        self.assertIsNotNone(core.read(self.app.locator(("claude-code", "after-clear"))))
+
     def test_resume_beside_an_ended_worker_refuses_rather_than_join_the_drivers_tab(self):
         self.agent()
         lead = self.launch("lead", tab=True)["block_ids"][0]
