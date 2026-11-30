@@ -461,7 +461,17 @@ Repro, confirmed. A throwaway session held one pane labeled `rex-agents:feedface
 
 The last row matches the `cos-rsi-phase0` incident: an id with no transcript, so `resume` opens nothing. Each child also wrote a locator under its own id pointing at the worker's pane. The child inherits `REX_BLOCK` and `REX_AGENTS_RECORD`; its hook sees `CLAUDE_CODE_ENTRYPOINT=sdk-cli` and `CLAUDE_CODE_SESSION_ATTENDED=0` (Claude rewrote the `cli` it inherited), while the worker's own hooks, at startup and after `/clear`, see `cli`. The payload gives no other tell: the child's `source` is `startup`, like a Codex worker's first start.
 
-Fix: SessionStart returns before the locator and record when `CLAUDE_CODE_ENTRYPOINT` starts with `sdk-`. Replaying the three recorded hooks (payload and environment) through each checkout's `bin/rex-agents _hook claude-code SessionStart` against the live pane (`replay.py`, `replay-fix.out`):
+Signals weighed, against worker startup, worker `/clear`, and both children:
+
+| Signal | Worker startup | Worker `/clear` | Children | Verdict |
+| --- | --- | --- | --- | --- |
+| `CLAUDE_CODE_ENTRYPOINT` | `cli` | `cli` | `sdk-cli` | Used. Claude rewrites only an inherited `cli`; a child given another value (`bench`) keeps it (dx self-review, from the 2.1.332 initializer; not run live). |
+| `CLAUDE_CODE_SESSION_ATTENDED` | `1` | `1` | `0` | Used. `1` in a pane no client watched. |
+| payload `source` | `startup` | `clear` | `startup` | Rejected: a Codex worker's first start is also `startup`, and a `-p --resume` child reports `resume`. |
+| process ancestry | parent is the pane root | same | parent is a tool shell under the worker | Rejected: Rex reports no pane pid, so it needs process-name matching, and a remote launch puts a shell above Claude. |
+| launch's pinned id | equal | differs | differs | Rejected: `/clear` changes it too. |
+
+Fix: in a Claude hook, either `CLAUDE_CODE_SESSION_ATTENDED=0` or an `sdk-*` entrypoint marks a child. SessionStart then writes neither locator nor record, but still returns the worker context, since a child with tools could rename the session. A Codex hook ignores both variables. A missed write costs a Claude worker only its `/clear` tracking; a wrong write costs its conversation, so either signal suffices. Replaying the three recorded hooks (payload and environment) through each checkout's `bin/rex-agents _hook claude-code SessionStart` against a live pane with the same label (after the fix's revision, a fresh `sleep` pane, `REX_BLOCK` rewritten to it; `pane.py`, `replay.py`, `replay2.out`):
 
 - origin/main: both children set the record to their own id and write locators; `/clear` sets it.
 - This branch: both children leave the record at `PINNED` and write no locator; `/clear` sets the record to `3704304f-…` and writes its locator.
