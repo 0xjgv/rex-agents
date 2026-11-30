@@ -434,4 +434,4 @@ Not verified:
 - A worker on another host: its hook cannot read the driver's record there, so it falls back to the human.
 - What makes Claude call a worker session unattended, and whether that 2-minute block can change.
 
-The suite has 139 tests.
+The suite has 140 tests.

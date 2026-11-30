@@ -1867,6 +1867,18 @@ class RelayTests(Base):
         self.assertIsNone(self.prompt())
         self.assertEqual(self.sent[-1][0], ["send", "juan", "--notify", "--from", "claude-code:s1"])
 
+    def test_a_driver_shell_without_rex_context_answers_through_its_locator(self):
+        # A tool shell that lost REX_*: the locator names the driver's pane on a server other than the default.
+        request = "c" * 32
+        core.atomic(self.home/".local/state/rex-agents/requests"/ME/f"{request}.json", {"request": request, "worker": "helper"})
+        app = Fake(self.tmp/"cache")
+        app.servers, app.ids, app.offline = self.app.servers, self.app.ids, {None}
+        core.atomic(app.locator(DRIVER), dict(server="unix:s", session="session:a", block=self.driver))
+        self.agent()
+        self.assertEqual(app.answer("helper", request, "allow")["behavior"], "allow")
+        self.assertEqual(core.read(self.home/".local/state/rex-agents/requests"/ME/f"{request}.verdict.json")["behavior"],
+                         "allow")
+
     def test_a_stale_verdict_is_ignored(self):
         os.environ["REX_AGENTS_PERMISSION_WAIT"] = "2"
         clock = itertools.count(0, 0.5)

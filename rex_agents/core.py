@@ -427,6 +427,7 @@ class Integration:
             raise Error("Invalid worker name or request ID")
         if behavior not in ("allow", "deny") or (reason is not None and behavior != "deny"):
             raise Error("Answer allow, or deny with an optional --reason")
+        self.where(identity, required=False)  # a tool shell that lost REX_* finds its pane, and server, in the locator
         # A worker carrying its driver's ID still runs in its own pane. Same-user files cannot stop more than this.
         if (own := self.own(identity)) and any((label := parse(b.get("label"))) and label[0] != HUMAN
                                                for b in self.panes() if b["block_id"] in own):
