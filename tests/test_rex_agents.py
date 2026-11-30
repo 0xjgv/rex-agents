@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import threading
 import unittest
 import uuid
 from unittest import mock
@@ -739,12 +740,18 @@ class LaunchTests(Base):
         self.assertEqual((self.app.requests[-1]["session_id"], self.placed()),
                          (first["session_id"], (second["block_ids"][0], "horizontal", 1 / 2)))
         self.assertNotIn(h1, (first["block_ids"][0], second["block_ids"][0]))
-        # A session with that label that holds a pane that is not the caller's worker is left alone.
+        # The one session with that label takes a new tab, even when it holds someone else's pane.
         self.app.names["session:b"] = "shared"
         self.app.add("session:b")
-        self.launch("t3", new_session="shared")
-        self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
-        self.assertEqual(self.app.requests[-1]["label"], "shared")
+        t3 = self.launch("t3", new_session="shared")
+        self.assertEqual(self.app.calls[-1], ("api", "call", "session.new_window", "-"))
+        self.assertEqual((t3["session_id"], self.app.requests[-1]["window_label"]), ("session:b", "t3"))
+        # Several sessions with that label leave the destination ambiguous.
+        self.app.names["session:c"] = "shared"
+        self.app.add("session:c")
+        with self.assertRaisesRegex(Error, "Multiple Rex sessions named shared"):
+            self.launch("t4", new_session="shared")
+        self.assertNotIn(f"rex-agents:{ME}:t4", self.app.labels())
 
     def test_invalid_new_session_label_is_refused_before_rex(self):
         self.agent()
@@ -1280,14 +1287,20 @@ class ResumeTests(Base):
         self.app.block = driver
         self.assertEqual(self.record("w1")["id"], "after-clear")
 
-    def test_resume_beside_an_ended_worker_opens_beside_the_driver(self):
+    def test_resume_beside_an_ended_worker_refuses_rather_than_join_the_drivers_tab(self):
         self.agent()
         lead = self.launch("lead", tab=True)["block_ids"][0]
         helper = self.launch("helper", beside="lead")["block_ids"][0]
         self.app.drop(lead)
         self.app.drop(helper)
+        requests = len(self.app.requests)
+        with self.assertRaisesRegex(Error, "no pane of yours named lead on this server.*--with WORKER, --new-session \\[LABEL\\], or --tab"):
+            self.app.resume("helper")
+        self.assertEqual(len(self.app.requests), requests)
+        # A record that also names a session label reopens there instead.
+        core.atomic(self.app.record(ME, "helper"), dict(self.record("helper"), new_session="play"))
         self.app.resume("helper")
-        self.assertEqual(self.app.splits()[-1]["anchor_id"], self.driver)
+        self.assertEqual((self.app.calls[-1], self.app.requests[-1]["label"]), (("api", "call", "session.create", "-"), "play"))
 
     def test_resume_reopens_a_grouped_worker_in_its_group(self):
         self.agent()
@@ -1305,6 +1318,238 @@ class ResumeTests(Base):
         with mock.patch.object(cli, "Integration", return_value=self.app), mock.patch("sys.stdout"):
             self.assertEqual(cli.main(["resume", "--name", "w1", "--task", "hi"]), 0)
         self.assertEqual(self.argv(self.app.splits()[-1])[-2:], ["--", "hi"])
+
+
+    def placement(self, name):
+        return {k: self.record(name)[k] for k in ("tab", "beside", "new_session", "group")}
+
+    def test_resume_with_places_the_worker_beside_another_and_records_it(self):
+        self.agent()
+        lead = self.launch("lead", tab=True)["block_ids"][0]
+        self.app.drop(self.launch("w1", group="team")["block_ids"][0])
+        resumed = self.app.resume("w1", beside="lead")
+        self.assertEqual((self.app.requests[-1]["anchor_id"], resumed["label"]), (lead, f"rex-agents:{ME}:w1"))
+        self.assertIn("--resume", self.argv(self.app.requests[-1]))
+        self.assertEqual(self.placement("w1"), dict(tab=False, beside="lead", new_session=False, group=None))
+        # A later bare resume replays the placement the last resume used.
+        self.app.drop(resumed["block_ids"][0])
+        self.app.resume("w1")
+        self.assertEqual(self.app.requests[-1]["anchor_id"], lead)
+
+    def test_resume_new_session_opens_the_worker_in_that_session_and_records_it(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        record = self.record("w1")
+        resumed = self.app.resume("w1", new_session="play")
+        request = self.app.requests[-1]
+        self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
+        self.assertEqual((request["label"], request["initial_windows"][0]["window_label"]), ("play", "w1"))
+        self.assertEqual(self.placement("w1"), dict(tab=False, beside=None, new_session="play", group=None))
+        self.assertEqual({k: v for k, v in self.record("w1").items() if k != "new_session" and k != "tab"},
+                         {k: v for k, v in record.items() if k != "new_session" and k != "tab"})
+        self.app.drop(resumed["block_ids"][0])
+        self.app.resume("w1")
+        self.assertEqual((self.app.calls[-1], self.app.requests[-1]["session_id"]),
+                         (("api", "call", "session.new_window", "-"), resumed["session_id"]))
+
+    def test_resume_tab_opens_a_tab_in_the_drivers_session(self):
+        self.agent()
+        self.launch("lead")
+        self.app.drop(self.launch("w1", beside="lead")["block_ids"][0])
+        self.app.resume("w1", tab=True)
+        request = self.app.requests[-1]
+        self.assertEqual(self.app.calls[-1], ("api", "call", "session.new_window", "-"))
+        self.assertEqual((request["session_id"], request["window_label"]), ("session:a", "w1"))
+        self.assertEqual(self.placement("w1"), dict(tab=True, beside=None, new_session=False, group=None))
+
+    def test_failed_resume_leaves_the_records_placement(self):
+        self.agent()
+        self.launch("lead", tab=True)
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        record = self.record("w1")
+        with self.assertRaisesRegex(Error, "No worker gone of yours"):
+            self.app.resume("w1", beside="gone")
+        self.app.split_error = Error("rex: timed out")
+        with self.assertRaisesRegex(Error, "outcome uncertain"):
+            self.app.resume("w1", beside="lead")
+        self.assertEqual(self.record("w1"), record)
+
+    def test_remote_resume_refuses_a_tab(self):
+        self.agent()
+        self.app.on("mini").drop(self.launch("w1", host="mini")["block_ids"][0])
+        record = self.record("w1")
+        with self.assertRaisesRegex(Error, "--tab opens a tab in your own session"):
+            self.app.resume("w1", tab=True)
+        self.assertEqual(self.record("w1"), record)
+
+    def test_resume_refuses_an_empty_session_label(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        record, requests = self.record("w1"), len(self.app.requests)
+        with self.assertRaisesRegex(Error, "Session label"):
+            self.app.resume("w1", new_session="")
+        self.assertEqual((self.record("w1"), len(self.app.requests)), (record, requests))
+
+    def test_resume_that_cannot_save_its_placement_names_the_running_worker(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        with mock.patch.object(core, "atomic", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(Error, "w1 resumed in session:n.*block:.*not saved.*disk full"):
+                self.app.resume("w1", new_session="play")
+
+    def test_session_start_waits_for_a_resume_saving_its_placement(self):
+        self.agent()
+        block = self.launch("w1")["block_ids"][0]
+        lock = core.record_lock(self.app.record(ME, "w1"))
+        self.app.block, driver = block, self.app.block
+        with lock:
+            hook = threading.Thread(target=self.app.hook, args=("claude-code", "SessionStart", {"session_id": "new"}))
+            hook.start()
+            hook.join(0.3)
+            self.assertTrue(hook.is_alive())
+            self.assertEqual(self.record("w1")["id"], SID)
+        hook.join(5)
+        self.app.block = driver
+        self.assertEqual(self.record("w1")["id"], "new")
+
+    def test_resume_refuses_an_empty_anchor_or_label_on_any_host(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        self.app.on("mini").drop(self.launch("w2", host="mini")["block_ids"][0])
+        for name, kw, error in (("w1", dict(beside=""), "Worker name"), ("w2", dict(new_session=""), "Session label"),
+                                ("w2", dict(beside=""), "Worker name")):
+            record, requests = self.record(name), len(self.app.requests)
+            with self.subTest(name=name, kw=kw), self.assertRaisesRegex(Error, error):
+                self.app.resume(name, **kw)
+            self.assertEqual((self.record(name), len(self.app.requests)), (record, requests))
+
+    def test_resume_holds_the_launch_lock_until_it_saves_its_placement(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        launch, held = self.app.launch, []
+
+        def probe(*args, **kw):
+            # No other launch or resume of this name may run between the pane opening and the placement save.
+            result = launch(*args, **kw)
+            with open(self.app.cache/"launch.lock", "a") as other:
+                try:
+                    core.fcntl.flock(other, core.fcntl.LOCK_EX | core.fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+            return result
+
+        with mock.patch.object(self.app, "launch", side_effect=probe):
+            self.app.resume("w1", new_session="play")
+        self.assertEqual((held, self.record("w1")["new_session"]), ([True], "play"))
+
+    def test_resume_that_cannot_reread_its_record_names_the_running_worker(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        launch = self.app.launch
+
+        def corrupted(*args, **kw):
+            result = launch(*args, **kw)
+            self.app.record(ME, "w1").write_text("{")
+            return result
+
+        with mock.patch.object(self.app, "launch", side_effect=corrupted):
+            with self.assertRaisesRegex(Error, "w1 resumed in session:.*its new placement was not saved"):
+                self.app.resume("w1", new_session="play")
+
+    def test_resume_beside_an_anchor_on_an_unreachable_host_reports_the_rex_error(self):
+        self.agent()
+        self.launch("lead", host="mini")
+        self.app.on("mini").drop(self.launch("helper", beside="lead", host="mini")["block_ids"][0])
+        self.app.offline.add("mini")
+        with self.assertRaisesRegex(Error, "rex: timed out"):
+            self.app.resume("helper")
+
+    def test_session_start_leaves_no_lock_where_no_record_is(self):
+        self.agent()
+        block = self.launch("w1")["block_ids"][0]
+        record = self.app.record(ME, "w1")
+        record.unlink()
+        record.with_name("w1.json.lock").unlink()  # as on a remote host, where launch wrote neither
+        self.app.block = block
+        self.app.hook("claude-code", "SessionStart", {"session_id": "new"})
+        self.assertEqual(list(record.parent.iterdir()), [])
+
+    def test_resume_beside_an_anchor_that_ends_during_the_resume_uses_the_fallback(self):
+        self.agent()
+        lead = self.launch("lead", tab=True)["block_ids"][0]
+        self.app.drop(self.launch("helper", beside="lead")["block_ids"][0])
+        core.atomic(self.app.record(ME, "helper"), dict(self.record("helper"), new_session="play"))
+        # A live anchor wins over the fallback label, even one two sessions share.
+        for session in ("session:p1", "session:p2"):
+            self.app.names[session] = "play"
+            self.app.add(session)
+        helper = self.app.resume("helper")["block_ids"][0]
+        self.assertEqual(self.app.requests[-1]["anchor_id"], lead)
+        self.app.drop(helper)
+        del self.app.names["session:p2"], self.app.sessions["session:p2"]
+        panes, dropped = self.app.panes, []
+
+        def ending(*args, **kw):
+            # The lead ends just before launch lists the panes.
+            if not dropped:
+                self.app.drop(lead)
+                dropped.append(lead)
+            return panes(*args, **kw)
+
+        creates = len([c for c in self.app.calls if c[:3] == ("api", "call", "session.create")])
+        with mock.patch.object(self.app, "panes", side_effect=ending):
+            self.app.resume("helper")
+        self.assertEqual(dropped, [lead])
+        self.assertEqual(len([c for c in self.app.calls if c[:3] == ("api", "call", "session.create")]), creates)
+        self.assertEqual((self.app.calls[-1], self.app.requests[-1]["session_id"]),
+                         (("api", "call", "session.new_window", "-"), "session:p1"))
+
+    def test_lock_is_reentrant_only_on_its_own_thread(self):
+        entered = []
+
+        def enter():
+            with self.app.lock():
+                entered.append(True)
+
+        with self.app.lock():
+            other = threading.Thread(target=enter)
+            other.start()
+            other.join(0.3)
+            self.assertEqual(entered, [])
+        other.join(5)
+        self.assertEqual(entered, [True])
+
+    def test_resume_refuses_two_placements_and_never_restores_a_deleted_record(self):
+        self.agent()
+        self.launch("lead", tab=True)
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        record, requests = self.record("w1"), len(self.app.requests)
+        with self.assertRaisesRegex(Error, "one placement"):
+            self.app.resume("w1", beside="lead", new_session="play")
+        self.assertEqual((self.record("w1"), len(self.app.requests)), (record, requests))
+        launch = self.app.launch
+
+        def uninstalled(*args, **kw):
+            result = launch(*args, **kw)
+            self.app.record(ME, "w1").unlink()
+            return result
+
+        with mock.patch.object(self.app, "launch", side_effect=uninstalled):
+            with self.assertRaisesRegex(Error, "w1 resumed in .*not saved"):
+                self.app.resume("w1", new_session="play")
+        self.assertFalse(self.app.record(ME, "w1").exists())
+
+    def test_cli_resume_takes_one_placement(self):
+        self.agent()
+        lead = self.launch("lead", tab=True)["block_ids"][0]
+        self.app.drop(self.launch("w1")["block_ids"][0])
+        with mock.patch.object(cli, "Integration", return_value=self.app), mock.patch("sys.stdout"):
+            self.assertEqual(cli.main(["resume", "--name", "w1", "--with", "lead"]), 0)
+            self.assertEqual(self.app.requests[-1]["anchor_id"], lead)
+            for both in (["--tab", "--with", "lead"], ["--tab", "--new-session"], ["--new-session", "x", "--with", "lead"]):
+                with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                    cli.main(["resume", "--name", "w1", *both])
 
 
 class ExecTests(Base):
@@ -1520,10 +1765,12 @@ class HostTests(Base):
         self.app.on("mini").drop(helper["block_ids"][0])
         self.app.resume("helper")
         self.assertEqual(self.app.requests[-1]["anchor_id"], lead["block_ids"][0])
-        # A lead that now runs on the driver's server is no anchor on mini: helper gets a session of its own there.
+        # A lead that now runs on the driver's server is no anchor on mini.
         self.app.cleanup()
         self.launch("lead")
-        self.app.resume("helper")
+        with self.assertRaisesRegex(Error, r"no pane of yours named lead on mini; resume it with --with WORKER or --new-session \[LABEL\]$"):
+            self.app.resume("helper")
+        self.app.resume("helper", new_session=True)
         self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
         self.assertIn("helper", self.app.servers["mini"].names.values())
 

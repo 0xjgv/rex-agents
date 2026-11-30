@@ -11,6 +11,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -63,6 +64,10 @@ class Error(Exception):
     pass
 
 
+class NoAnchor(Error):
+    """launch --with names no pane of the caller's on the target; raised before any Rex change."""
+
+
 class CommandError(Error):
     """The subprocess exited unsuccessfully, rather than timing out locally."""
     stdout = ""  # what it printed before failing: `rex wait` reports a pane's end there
@@ -112,6 +117,19 @@ def read(path, default=None):
         return default
     except (ValueError, OSError) as exc:
         raise Error(f"Cannot read {path}: {exc}") from exc
+
+
+@contextlib.contextmanager
+def locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(path, "a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def record_lock(record):
+    """Held by each read-modify-write of a worker record: resume saving a placement, the hook saving an ID."""
+    return locked(record.with_name(record.name + ".lock"))
 
 
 def working_directory(cwd):
@@ -251,6 +269,7 @@ class Integration:
         self.server = server or os.environ.get("REX_SERVER")
         self.session = session or os.environ.get("REX_SESSION")
         self.block = block or os.environ.get("REX_BLOCK")
+        self.locking = None  # the thread holding launch.lock, which resume keeps across its launch
 
     def rex(self, *args, stdin=None, timeout=12):
         # Rex's --timeout limits connecting and each request, never a stream; timeout=None lets `rex wait` run on.
@@ -320,8 +339,11 @@ class Integration:
                     # learns each here. The hook stays quiet: a failed write leaves resume without an ID.
                     with contextlib.suppress(Error, OSError):
                         record = Path(os.environ[RECORD]) if RECORD in os.environ else self.record(*worker)
+                        # A remote worker's record path names the driver's machine, so lock only one that exists.
                         if (data := read(record)) and kind.startswith(str(data.get("kind"))):
-                            atomic(record, dict(data, id=native_id))
+                            with record_lock(record):
+                                if (data := read(record)) and kind.startswith(str(data.get("kind"))):
+                                    atomic(record, dict(data, id=native_id))
                     context = KEEP_NAME if worker[0] == HUMAN else f"{KEEP_NAME}\n\n{OWNER}"
                     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
             return
@@ -593,10 +615,15 @@ class Integration:
 
     @contextlib.contextmanager
     def lock(self):
-        self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.cache/"launch.lock", "a") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        if self.locking == threading.get_ident():
             yield
+            return
+        with locked(self.cache/"launch.lock"):
+            self.locking = threading.get_ident()
+            try:
+                yield
+            finally:
+                self.locking = None
 
     def launch(self, name, cwd, model, task=None, effort=None, tab=False, beside=None, new_session=False,
                env=None, permission_mode=None, disallowed_tools=None, group=None, append_system_prompt=None,
@@ -604,14 +631,14 @@ class Integration:
         """Open a worker, on the Rex server host if given; with resume, the native conversation ID its record holds,
         reopen that conversation."""
         given = locals()
-        if not re.fullmatch(NAME, name):
+        if not all(re.fullmatch(NAME, n) for n in (name, *([beside] if beside is not None else ()))):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
         if host is not None:
             if not re.fullmatch(HOST, host):
                 raise Error("Invalid --host: expected a `rex hosts` label or a Rex server address")
             if tab:
                 raise Error("--tab opens a tab in your own session; with --host, use --new-session, --group, or --with")
-            if not (new_session or group or beside):
+            if new_session is False and group is None and beside is None:
                 new_session = True  # a session of its own on that host, named after it
         # Bare --new-session names the session after the worker; a label lets several workers share one.
         session_label = name if new_session is True else new_session
@@ -726,14 +753,18 @@ class Integration:
             if beside:
                 anchor = next((b for b in there if parse(b.get("label")) == (me, beside)), None)
                 if anchor is None:
-                    raise Error(f"No worker {beside} of yours to open beside")
+                    raise NoAnchor(f"No worker {beside} of yours to open beside")
             session = anchor["session"] if anchor else None
             if new_session or group:
-                taken = set() if group else {b["session"] for b in there if (parse(b.get("label")) or (None,))[0] != me}
+                # A named session is shared, so its new tab may sit beside anyone's panes. Bare --new-session wants a
+                # session of its own, so it skips one where any pane is not the caller's worker.
+                shared = group or new_session is not True
+                taken = set() if shared else {b["session"] for b in there if (parse(b.get("label")) or (None,))[0] != me}
                 matches = [s["session_id"] for s in decode(target.rex("ls", "--json")).get("sessions", [])
                            if s.get("label") == session_label and s["session_id"] not in taken]
-                if group and len(matches) > 1:
-                    raise Error(f"Multiple Rex sessions named {group}; choose a unique group name")
+                if shared and len(matches) > 1:
+                    raise Error(f"Multiple Rex sessions named {session_label}; choose a unique "
+                                f"{'group name' if group else 'session label'}")
                 session = next(iter(matches), None)
             if group:
                 # Only split a tab occupied entirely by this conversation's workers.
@@ -746,10 +777,11 @@ class Integration:
             if not resume:
                 # Written before the pane opens, so a Codex worker's SessionStart hook finds it. Relaunching overwrites it.
                 flags = {k: given[k] for k in RECORDED}
-                atomic(self.record(me, name), dict(
-                    flags, kind=kind, id=native_id, cwd=str(directory), env=["".join(e) for e in env],
-                    driver=identity and ":".join(identity),
-                    launched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+                with record_lock(self.record(me, name)):
+                    atomic(self.record(me, name), dict(
+                        flags, kind=kind, id=native_id, cwd=str(directory), env=["".join(e) for e in env],
+                        driver=identity and ":".join(identity),
+                        launched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
             if host is None:
                 # The caller's PATH goes first, as `rex split` sends it.
                 options = dict(command=argv, cwd=str(directory),
@@ -810,26 +842,58 @@ class Integration:
             return dict(result, session_id=session, name=name, label=label, registration="pending",
                         **({"host": host} if host else {}))
 
-    def resume(self, name, task=None):
-        """Reopen an ended worker's own conversation, in the same place and with the same flags."""
+    def resume(self, name, task=None, tab=False, beside=None, new_session=False):
+        """Reopen an ended worker's own conversation with the same flags, in the same place, or in the one placement
+        given, which the record then keeps."""
         if not re.fullmatch(NAME, name):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
+        # An explicit empty label still counts as given, so launch refuses it.
+        given = [bool(tab), beside is not None, new_session is not False]
+        if sum(given) > 1:
+            raise Error("Give resume one placement: --tab, --with, or --new-session")
+        placed = any(given)
         me = owner(native_identity())
-        data = read(path := self.record(me, name))
-        if not data:
-            names = sorted(p.stem for p in (self.state/me).glob("*.json"))
-            raise Error(f"No record for worker {name} at {path}; yours: {', '.join(names) or 'none'}")
-        if not data.get("id"):
-            if data.get("host"):
-                raise Error(f"Worker {name} ran on {data['host']}, whose SessionStart hook cannot write its conversation "
-                            f"ID to {path} on this machine; launch it again instead")
-            raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
-        flags = {k: data.get(k) for k in RECORDED}
-        # A --with anchor that has ended, or that runs on another server now, falls back to the default placement.
-        if flags["beside"] and not any(w["name"] == flags["beside"] and w.get("host") == flags["host"]
-                                       for w in self.status()["workers"]):
-            flags["beside"] = None
-        return self.launch(name, task=task, resume=data["id"], **flags)
+        # launch.lock, held from reading the record to saving it, keeps another launch or resume of this name out.
+        with self.lock():
+            data = read(path := self.record(me, name))
+            if not data:
+                names = sorted(p.stem for p in (self.state/me).glob("*.json"))
+                raise Error(f"No record for worker {name} at {path}; yours: {', '.join(names) or 'none'}")
+            if not data.get("id"):
+                if data.get("host"):
+                    raise Error(f"Worker {name} ran on {data['host']}, whose SessionStart hook cannot write its "
+                                f"conversation ID to {path} on this machine; launch it again instead")
+                raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
+            flags = {k: data.get(k) for k in RECORDED}
+            placement = dict(tab=tab, beside=beside, new_session=new_session, group=None)
+            if placed:
+                flags.update(placement)
+            try:
+                # A recorded label is only the fallback for a recorded anchor, so a live anchor takes the worker.
+                result = self.launch(name, task=task, resume=data["id"],
+                                     **(dict(flags, new_session=False) if flags["beside"] else flags))
+            except NoAnchor:
+                # A recorded --with anchor that has ended, or that runs on another server now, gives way to the
+                # record's session label; the default placement would be the caller's own tab.
+                if placed:
+                    raise
+                if not flags["new_session"]:
+                    options = "--with WORKER or --new-session [LABEL]" if flags["host"] else \
+                        "--with WORKER, --new-session [LABEL], or --tab"
+                    raise Error(f"Worker {name} opened beside {flags['beside']}, but there is no pane of yours named "
+                                f"{flags['beside']} on {flags['host'] or 'this server'}; resume it with {options}") from None
+                result = self.launch(name, task=task, resume=data["id"], **dict(flags, beside=None))
+            if placed:
+                # Only now, so a failed resume leaves the last real placement; reread for the hook's conversation ID.
+                try:
+                    with record_lock(path):
+                        if (now := read(path)) is None:  # uninstall removed it, environment values included
+                            raise Error("the record is gone")
+                        atomic(path, dict(now, **placement))
+                except (Error, OSError) as exc:
+                    raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its "
+                                f"new placement was not saved to {path}: {exc}") from exc
+        return result
 
     def status(self, every=False):
         """The caller's live workers on the driver's Rex server, then on each server its records name, oldest first on

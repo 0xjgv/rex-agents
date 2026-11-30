@@ -19,6 +19,15 @@ def task(args):
     return Path(args.task_file).read_text() if args.task_file else args.task
 
 
+def placements(command):
+    where = command.add_mutually_exclusive_group()
+    where.add_argument("--tab", action="store_true", help="Open the worker in a new tab of the driver's session")
+    where.add_argument("--new-session", nargs="?", const=True, default=False, metavar="LABEL",
+                       help="Open the worker in a tab of the Rex session LABEL, created if needed; LABEL defaults to the worker's name")
+    where.add_argument("--with", dest="beside", metavar="WORKER", help="Open the worker beside your worker WORKER, in its tab")
+    return where
+
+
 def parser():
     p = argparse.ArgumentParser(description="Launch interactive Claude Code and Codex workers into Rex panes, and close the ones you own.")
     for option in ("server", "session", "block"):
@@ -38,15 +47,12 @@ def parser():
     launch.add_argument("--env", action="append", metavar="KEY=VALUE", help="Set a worker variable; repeatable")
     launch.add_argument("--host", metavar="HOST",
                         help="Run the worker on another machine's Rex server: a `rex hosts` label or an address")
-    where = launch.add_mutually_exclusive_group()
-    where.add_argument("--group", metavar="NAME", help="Share session NAME, with one worker grid per conversation")
-    where.add_argument("--tab", action="store_true", help="Open the worker in a new tab of the driver's session")
-    where.add_argument("--new-session", nargs="?", const=True, default=False, metavar="LABEL",
-                       help="Open the worker in a tab of the Rex session LABEL, created if needed; LABEL defaults to the worker's name")
-    where.add_argument("--with", dest="beside", metavar="WORKER", help="Open the worker beside your worker WORKER, in its tab")
+    placements(launch).add_argument("--group", metavar="NAME",
+                                    help="Share session NAME, with one worker grid per conversation")
     resume = commands.add_parser("resume", help="Reopen an ended worker's own conversation, as launched")
     resume.add_argument("--name", required=True)
     tasks(resume)
+    placements(resume)
     cleanup = commands.add_parser("cleanup", help="Close workers owned by this native driver, including unfinished work")
     cleanup.add_argument("--name", help="Close only this owned worker")
     status = commands.add_parser("status", help="List this driver's live workers")
@@ -82,7 +88,7 @@ def main(argv=None):
                                 append_system_prompt=args.append_system_prompt_file
                                 and Path(args.append_system_prompt_file).read_text())
         elif args.command == "resume":
-            result = app.resume(args.name, task(args))
+            result = app.resume(args.name, task(args), tab=args.tab, beside=args.beside, new_session=args.new_session)
         elif args.command == "cleanup":
             result = app.cleanup(name=args.name)
             print(json.dumps(result, indent=2))

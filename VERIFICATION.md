@@ -435,3 +435,13 @@ Not verified:
 - What makes Claude call a worker session unattended, and whether that 2-minute block can change.
 
 The suite has 140 tests.
+
+## Resume takes a placement (2026-11-30)
+
+`resume --name NAME` takes `--with WORKER`, `--new-session [LABEL]`, or `--tab`, and the record keeps the placement once the resume succeeds. Live, Rex 0.1.0-preview.25, from this branch's `bin/rex-agents` with no install: a fake `claude` on `PATH` that prints its argv and sleeps, `CLAUDE_CODE_SESSION_ID=ra-live-probe-<pid>` as a stand-in driver, and `XDG_STATE_HOME`, `XDG_CACHE_HOME`, and `CLAUDE_CONFIG_DIR` in a scratch directory, so no live worker, record, or config was touched.
+
+- `launch` `lead` and `w1` with `--new-session ra-live-lead-<pid>`, then `cleanup --name w1`. `resume --name w1 --with lead` split `lead`'s pane: `session.view` on that session showed one window, `lead`, holding both blocks, and the record changed to `beside: lead`, `new_session: false`.
+- `cleanup --name w1`, then `resume --name w1 --new-session ra-live-play-<pid>` created that session: `session.view` showed one window `w1` with the resumed block, and the record changed to `new_session: ra-live-play-<pid>`. A bare `resume` after another `cleanup --name w1` reopened it in a session with that label.
+- The conversation `id` stayed the same in the record throughout. A final `cleanup` closed both and left no `ra-live` session.
+
+Evidence: `.verification/resume-placement-2026-11-30/`. Fixture-only: a failed resume leaving the record, `--tab`, the remote `--tab` refusal, CLI mutual exclusion, a bare resume refusing when its `--with` anchor has ended (or using the record's session label), and `--new-session LABEL` reusing the one labeled session that holds another owner's pane and refusing two; the record lock between resume and the SessionStart hook; an empty label refused; a failed record save or reread naming the running worker; `launch.lock` held from resume's launch to its save; an empty `--with`/`--new-session` refused on any host; an unreachable anchor host failing with Rex's error; an anchor that ends mid-resume still taking the record's label, and a live anchor winning over it; `launch.lock` reentrant only on its own thread; two placements refused by `resume()`; a record deleted mid-resume left deleted. The suite has 157 tests.
