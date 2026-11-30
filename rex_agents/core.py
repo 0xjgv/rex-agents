@@ -729,11 +729,15 @@ class Integration:
                     raise Error(f"No worker {beside} of yours to open beside")
             session = anchor["session"] if anchor else None
             if new_session or group:
-                taken = set() if group else {b["session"] for b in there if (parse(b.get("label")) or (None,))[0] != me}
+                # A named session is shared, so its new tab may sit beside anyone's panes. Bare --new-session wants a
+                # session of its own, so it skips one where any pane is not the caller's worker.
+                shared = group or new_session is not True
+                taken = set() if shared else {b["session"] for b in there if (parse(b.get("label")) or (None,))[0] != me}
                 matches = [s["session_id"] for s in decode(target.rex("ls", "--json")).get("sessions", [])
                            if s.get("label") == session_label and s["session_id"] not in taken]
-                if group and len(matches) > 1:
-                    raise Error(f"Multiple Rex sessions named {group}; choose a unique group name")
+                if shared and len(matches) > 1:
+                    raise Error(f"Multiple Rex sessions named {session_label}; choose a unique "
+                                f"{'group name' if group else 'session label'}")
                 session = next(iter(matches), None)
             if group:
                 # Only split a tab occupied entirely by this conversation's workers.
@@ -810,8 +814,9 @@ class Integration:
             return dict(result, session_id=session, name=name, label=label, registration="pending",
                         **({"host": host} if host else {}))
 
-    def resume(self, name, task=None):
-        """Reopen an ended worker's own conversation, in the same place and with the same flags."""
+    def resume(self, name, task=None, tab=False, beside=None, new_session=False):
+        """Reopen an ended worker's own conversation with the same flags, in the same place, or in the one placement
+        given, which the record then keeps."""
         if not re.fullmatch(NAME, name):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
         me = owner(native_identity())
@@ -825,11 +830,22 @@ class Integration:
                             f"ID to {path} on this machine; launch it again instead")
             raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
         flags = {k: data.get(k) for k in RECORDED}
-        # A --with anchor that has ended, or that runs on another server now, falls back to the default placement.
-        if flags["beside"] and not any(w["name"] == flags["beside"] and w.get("host") == flags["host"]
-                                       for w in self.status()["workers"]):
+        placement = dict(tab=tab, beside=beside, new_session=new_session, group=None)
+        if tab or beside or new_session:
+            flags.update(placement)
+        # A recorded --with anchor that has ended, or that runs on another server now, gives way to the record's
+        # session label; the default placement would be the caller's own tab.
+        elif flags["beside"] and not any(w["name"] == flags["beside"] and w.get("host") == flags["host"]
+                                         for w in self.status()["workers"]):
+            if not flags["new_session"]:
+                raise Error(f"Worker {name} opened beside {flags['beside']}, but {flags['beside']} has ended; resume it with "
+                            f"--with WORKER, --new-session [LABEL], or --tab")
             flags["beside"] = None
-        return self.launch(name, task=task, resume=data["id"], **flags)
+        result = self.launch(name, task=task, resume=data["id"], **flags)
+        if (tab or beside or new_session):
+            # Only now, so a failed resume leaves the last real placement; reread to keep the hook's conversation ID.
+            atomic(path, dict(read(path) or data, **placement))
+        return result
 
     def status(self, every=False):
         """The caller's live workers on the driver's Rex server, then on each server its records name, oldest first on
