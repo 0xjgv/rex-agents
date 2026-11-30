@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -41,6 +42,13 @@ OWNER = ("You own your task. Use native subagents freely, and tell each one to p
 # A subagent cannot receive a Reason reply, so its question goes back to the worker that launched it.
 RETURN = ("You are a subagent of a rex-agents worker, and only its driver talks to the human. Do not ask the user. "
           "End your turn and put the question in your final reply; the agent that launched you will get it answered.")
+# An owned Claude worker's permission prompt waits this long for its driver's verdict, then pops up to the human. Claude
+# shows the prompt in the pane while the hook runs and blocks it about 2 minutes later in an unattended session, so the
+# wait leaves the human time to answer.
+PERMISSION_WAIT = 60
+MAX_PERMISSION_WAIT = 100
+SEND_GRACE = 10  # seconds a relay keeps retrying a send Reason refuses
+REQUEST = r"[0-9a-f]{32}"  # a permission request ID, from secrets.token_hex: never a leading "-" for argparse
 RECORD = "REX_AGENTS_RECORD"  # the worker's record, for its SessionStart hook
 # What `resume` needs to reopen a worker's own conversation with the flags it launched with.
 RECORDED = ("cwd", "model", "effort", "tab", "beside", "new_session", "env", "permission_mode", "disallowed_tools",
@@ -238,6 +246,8 @@ class Integration:
             self.cache /= "rex-agents"
         # Worker records outlive their panes and the cache, so `resume` can reopen a conversation.
         self.state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home()/".local/state")))/"rex-agents"/"workers"
+        # Permission requests awaiting a driver's verdict, under the owner hash of the driver that may answer them.
+        self.prompts = self.state.parent/"requests"
         self.server = server or os.environ.get("REX_SERVER")
         self.session = session or os.environ.get("REX_SESSION")
         self.block = block or os.environ.get("REX_BLOCK")
@@ -318,7 +328,7 @@ class Integration:
         if event not in BLOCKING:
             return
         try:
-            return self.alert((kind, native_id), payload)
+            return self.alert((kind, native_id), payload, event)
         except (Error, LookupError, TypeError):
             pass
 
@@ -327,11 +337,16 @@ class Integration:
         pane = next((b for b in self.panes(self.session) if b["block_id"] == self.block), {})
         return parse(pane.get("label"))
 
-    def alert(self, identity, payload):
+    def alert(self, identity, payload, event):
         """Send an owned worker's question to its driver; pop up other blocking prompts, since the pane may go unseen."""
         worker = self.worker()
         if not worker:
             return
+        if event == "PermissionRequest" and identity[0] == "claude-code" and worker[0] != HUMAN:
+            # A relay that fails falls back to the human, as a driver that does not answer does.
+            with contextlib.suppress(Error, OSError, ValueError, LookupError, TypeError, AttributeError):
+                if decision := self.relay(identity, worker, payload):
+                    return decision
         if payload.get("tool_name") in ("AskUserQuestion", ASK_USER[identity[0]]) and worker[0] != HUMAN:
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                     "permissionDecisionReason": RETURN if payload.get("agent_id") else RELAY}}
@@ -348,6 +363,86 @@ class Integration:
         person = decode(self.reason("who", "--json", identity=identity))["person"]
         self.reason("send", person, "--notify", "--from", ":".join(identity), identity=identity,
                     stdin=f"{worker[1]} is waiting in its Rex pane: {detail}")
+
+    def relay(self, identity, worker, payload):
+        """Ask the worker's driver to answer its permission prompt, and wait for the verdict: the hook's decision, or
+        None when there is no driver to ask or it does not answer in time."""
+        me, name = worker
+        record = Path(os.environ[RECORD]) if RECORD in os.environ else self.record(me, name)
+        data = read(record) or {}
+        driver = tuple(str(data.get("driver")).split(":", 1))
+        if owner(driver) != me:
+            return None  # a record from before drivers were recorded, or another driver's
+        address = next((s["address"] for s in decode(self.reason("who", "--json", identity=driver)).get("sessions", [])
+                        if s.get("is_me")), None)
+        if not address:
+            return None
+        request = secrets.token_hex(16)
+        # The driver's state directory, which the pane's XDG_STATE_HOME may not name: workers/<owner>/<name>.json's root.
+        folder = record.parents[2]/"requests"/me
+        pending, verdict = folder/f"{request}.json", folder/f"{request}.verdict.json"
+        tool = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        # A command goes in full; other input, such as a file Write carries, is capped.
+        shown = tool["command"] if isinstance(tool.get("command"), str) else json.dumps(tool, indent=2)[:4000]
+        subagent = f" for its subagent {payload.get('agent_type')} ({payload['agent_id']})" if payload.get("agent_id") else ""
+        wait = min(max(int(os.environ.get("REX_AGENTS_PERMISSION_WAIT", PERMISSION_WAIT)), 0), MAX_PERMISSION_WAIT)
+        answer = f"rex-agents answer {name} {request}"
+        try:
+            atomic(pending, dict(request=request, worker=name, tool=payload.get("tool_name"), input=tool,
+                                 agent_id=payload.get("agent_id"), cwd=payload.get("cwd"), at=time.time()))
+            start = time.monotonic()
+            deadline, sent = start + wait, False
+            while time.monotonic() < deadline:
+                if not sent:
+                    try:
+                        self.reason("send", address, "--from", ":".join(identity), identity=identity, stdin=(
+                            f"{name} asks permission{subagent} to run {payload.get('tool_name')} in {payload.get('cwd')}:"
+                            f"\n\n{shown}"
+                            f"\n\nAnswer within {int(deadline - time.monotonic())} s with `{answer} allow` or "
+                            f"`{answer} deny --reason TEXT`. Without an answer the prompt pops up to the human."))
+                        sent = True
+                    except CommandError:
+                        # A new worker's session registers with Reason a few seconds after it starts; past that, the
+                        # human gets the prompt while there is time to answer it.
+                        if time.monotonic() - start > SEND_GRACE:
+                            return None
+                found = read(verdict) or {}
+                if found.get("request") == request and found.get("behavior") in ("allow", "deny"):
+                    decision = {"behavior": found["behavior"]}
+                    if found["behavior"] == "deny":
+                        decision["message"] = "Your driver denied this" + (f": {found['message']}" if found.get("message") else ".")
+                    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+                time.sleep(0.5)
+            return None
+        finally:
+            pending.unlink(missing_ok=True)
+            verdict.unlink(missing_ok=True)
+
+    def answer(self, name, request, behavior, reason=None):
+        """Give the verdict on a permission request from one of the caller's workers."""
+        identity = native_identity()
+        if not identity:
+            raise Error("answer requires a native conversation identity: only the worker's driver can answer")
+        if not re.fullmatch(NAME, name) or not re.fullmatch(REQUEST, request):
+            raise Error("Invalid worker name or request ID")
+        if behavior not in ("allow", "deny") or (reason is not None and behavior != "deny"):
+            raise Error("Answer allow, or deny with an optional --reason")
+        self.where(identity, required=False)  # a tool shell that lost REX_* finds its pane, and server, in the locator
+        # A worker carrying its driver's ID still runs in its own pane. Same-user files cannot stop more than this.
+        if (own := self.own(identity)) and any((label := parse(b.get("label"))) and label[0] != HUMAN
+                                               for b in self.panes() if b["block_id"] in own):
+            raise Error("Workers cannot answer permission prompts; only the driver that launched the worker can")
+        pending = self.prompts/owner(identity)/f"{request}.json"
+        gone = Error(f"No pending permission request {request} from your worker {name}: it was answered, it timed out "
+                     "and went to the human, or another driver owns it")
+        if (read(pending) or {}).get("worker") != name:
+            raise gone
+        verdict = pending.with_name(f"{request}.verdict.json")
+        atomic(verdict, dict(request=request, behavior=behavior, **({"message": reason} if reason else {})))
+        if not pending.exists():  # the hook gave up while this was written
+            verdict.unlink(missing_ok=True)
+            raise gone
+        return dict(name=name, request=request, behavior=behavior)
 
     def where(self, identity, *, required=True):
         """Fill the driver's pane from its SessionStart locator when the shell lacks Rex context. The block is enough:
@@ -653,6 +748,7 @@ class Integration:
                 flags = {k: given[k] for k in RECORDED}
                 atomic(self.record(me, name), dict(
                     flags, kind=kind, id=native_id, cwd=str(directory), env=["".join(e) for e in env],
+                    driver=identity and ":".join(identity),
                     launched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
             if host is None:
                 # The caller's PATH goes first, as `rex split` sends it.

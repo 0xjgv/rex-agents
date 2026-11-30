@@ -5,7 +5,7 @@ import shlex
 import shutil
 import time
 
-from .core import ASK_USER, CLI, ROOT, Error, atomic, read
+from .core import ASK_USER, CLI, MAX_PERMISSION_WAIT, ROOT, Error, atomic, read
 
 # SessionStart records the pane for drivers whose tool shells lose REX_*; the rest alert on
 # prompts that block a launched worker. Codex has no hook for request_user_input, which only Plan mode offers.
@@ -47,7 +47,9 @@ def edit_hooks(document, kind, remove=False):
             hooks.pop(event)
     if not remove:
         for event, matcher in EVENTS[kind].items():
-            group = {"hooks": [{"type": "command", "command": hook_command(kind, event), "timeout": 15}]}
+            # Claude's PermissionRequest hook waits for the driver's verdict. Codex keeps its definitions, and their trust.
+            timeout = MAX_PERMISSION_WAIT + 30 if (kind, event) == ("claude-code", "PermissionRequest") else 15
+            group = {"hooks": [{"type": "command", "command": hook_command(kind, event), "timeout": timeout}]}
             hooks.setdefault(event, []).append({"matcher": matcher, **group} if matcher else group)
     if not hooks:
         document.pop("hooks", None)

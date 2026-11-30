@@ -398,4 +398,40 @@ Not verified:
 - How a dropped connection ends a long remote `wait`.
 - Reason messages between a driver and a worker on different machines, and permission-prompt notifications from a remote worker.
 
-The suite has 121 tests.
+The suite had 121 tests.
+
+## Permission prompts go to the driver (2026-11-30)
+
+An owned Claude worker's `PermissionRequest`, a subagent's included, goes to its driver over Reason, and `rex-agents answer` returns the verdict through the hook.
+
+Live, Claude Code 2.1.332, Rex 0.1.0-preview.25, driver this conversation, Haiku 5.5 low-effort workers in `bypassPermissions`, each in its own throwaway `--new-session`. Test hooks came through the worker's `--settings`; the worker's `XDG_DATA_HOME` pointed at an empty directory so the installed rex-agents hooks stayed inert; from the second run on, `REX_AGENTS_REASON` pointed at a wrapper that logs every Reason call and drops each `--notify`, so no test prompt reached the human. Raw evidence: `.verification/probe/` and `.verification/e2e/`.
+
+Prototype, a hook script that logs its payload and answers allow:
+
+- `rm -rf "$(...)"`, brace expansion, `${X:=...}`, `eval`, and zsh glob qualifiers ran under bypass with no prompt. ``rm -rf "`echo \"/tmp/x\"`"`` raised `PermissionRequest` every time; the pane shows `Dangerous rm operation on statically-unresolvable target: command substitution output`. The exact `can't be sure it read this command the way the shell will` text was not reproduced; both are Claude's dangerous-removal safety checks, and both ask even under bypass.
+- The worker's own call: the hook's allow ran it, `Allowed by PermissionRequest hook`.
+- A subagent's call: `PermissionRequest` fired with `agent_id` and `agent_type: general-purpose`, and the allow ran it. The payload carries no reason text, and `permission_suggestions` was `[]`.
+- Claude shows the prompt in the pane while the hook runs, with `Claude Code will automatically block this request in 2:00, to avoid holding up an unattended session`. A hook that slept 620 s never got to answer: the call was denied by the built-in safety check about 2 minutes after it appeared. So the hook's own timeout (the 600 s default, unconfirmed) never comes into play; the 2-minute block bounds the relay. That is why the wait is 60 s, at most 100.
+
+End to end, the branch's `_hook claude-code PermissionRequest` in worker `relay-e2e`:
+
+- Allow: the driver got one message from the worker with the full command, the directory, and both answer commands. The first send from a worker 0 s old failed (`this session isn't registered with Reason Network`) and the retry sent it. `rex-agents answer relay-e2e <id> allow` → `Allowed by PermissionRequest hook`, and the command ran.
+- Deny: `answer … deny --reason "relay e2e: denied on purpose, use the scratch dir instead"` → `Not run · permission denied`, `Reason: Your driver denied this: relay e2e: denied on purpose, use the scratch dir instead`; the worker did not run it or a substitute.
+- Non-owner: the same `answer` under another `CLAUDE_CODE_SESSION_ID` exited 1 with `No pending permission request … or another driver owns it`; the owner's answer then landed.
+- Subagent: the message read `relay-e2e asks permission for its subagent general-purpose (a42aefe5c96713086)`, and `allow` let the subagent run it.
+- No answer: after 62 s the hook sent `send <person> --notify` with `relay-e2e is waiting in its Rex pane: approve Bash: …` (caught by the wrapper), the prompt stayed in the pane with 0:59 left, and Claude blocked it at about 2 minutes.
+- Human-launched worker (`rex-agents:-:relay-human`, record `driver: null`): no relay; the `--notify` went out at once, as before.
+
+- After the review fixes, a fresh `relay-e2e` relayed and `allow` ran its command again. `answer` from this conversation's own pane, itself an owned cos worker, was refused with `Workers cannot answer permission prompts`; the driver ran it from outside that pane (no `REX_BLOCK`, a temp cache), as it launched these workers past the nesting guard.
+
+The first e2e run, before the wrapper, sent the human a real pop-up through the fallback, and showed the unregistered-sender failure that the retry fixes.
+
+Fixture-only: requests kept beside the record when the pane names another state directory, an answer landing after the hook gave up reported gone, a relay Reason keeps refusing falling back after 10 s, non-command input capped, the request files' modes (directory 0700, files 0600), a verdict naming another request ignored, a malformed wait falling back to the human, the clamp, Codex prompts not relayed, the install timeout (Claude's `PermissionRequest` 130 s, every other entry 15 s), and `answer`'s argument checks.
+
+Not verified:
+
+- Codex: its `PermissionRequest` output shape was not checked, so Codex workers keep the human notification.
+- A worker on another host: its hook cannot read the driver's record there, so it falls back to the human.
+- What makes Claude call a worker session unattended, and whether that 2-minute block can change.
+
+The suite has 140 tests.
