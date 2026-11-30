@@ -4,6 +4,7 @@ import io
 import itertools
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -1215,6 +1216,7 @@ class ResumeTests(Base):
         self.assertEqual(self.argv(self.app.splits()[0])[1:5], ["--name", "w1", "--session-id", record["id"]])
         self.assertEqual((record["kind"], record["cwd"], record["effort"]), ("claude", str(self.cwd.resolve()), "low"))
         self.assertEqual(self.app.record(ME, "w1"), self.home/".local/state/rex-agents/workers"/ME/"w1.json")
+        self.assertEqual(record["driver"], "claude-code:drv")
 
     def test_resume_reopens_the_conversation_with_its_launch_flags(self):
         self.agent()
@@ -1545,6 +1547,9 @@ class HostTests(Base):
 class HookTests(Base):
     def setUp(self):
         super().setUp()
+        self.fake_reason()
+
+    def fake_reason(self):
         engine = self.tmp/"reason"
         engine.write_text("#!/bin/sh\n")
         engine.chmod(0o755)
@@ -1685,6 +1690,277 @@ class HookTests(Base):
         self.assertEqual(self.sent, [])
 
 
+class RelayTests(Base):
+    """An owned Claude worker's permission prompt goes to its driver, who answers it with `rex-agents answer`."""
+
+    def setUp(self):
+        super().setUp()
+        HookTests.fake_reason(self)
+        self.app.sessions["session:a"][-1]["label"] = f"rex-agents:{ME}:helper"
+        core.atomic(self.app.record(ME, "helper"), {"kind": "claude", "id": "s1", "driver": "claude-code:drv"})
+        def run(argv, *, env=None, stdin=None, timeout=12):
+            self.sent.append((argv[1:], env, stdin))
+            if argv[1] == "who":
+                me = env["REASON_NETWORK_SESSION"] == "drv"
+                return json.dumps({"person": "juan", "sessions": [
+                    {"address": "juan/other", "is_me": False}, {"address": "juan/driver", "is_me": me}]})
+            return ""
+        self.run.side_effect = run
+
+    def prompt(self, command="rm -rf build", **payload):
+        """A permission prompt that the driver never answers."""
+        with mock.patch.object(core.time, "sleep"):
+            return self.app.hook("claude-code", "PermissionRequest", {
+                "session_id": "s1", "tool_name": "Bash", "cwd": "/work", "tool_input": {"command": command}, **payload})
+
+    def answer(self, *argv, identity="drv", pane=None):
+        """Run `rex-agents answer` as the driver conversation identity, from the driver's pane unless given another."""
+        saved, worker = dict(os.environ), self.app.block
+        os.environ.pop("REX_AGENTS_RECORD", None)
+        self.agent(native_id=identity)
+        self.app.block = pane or self.driver
+        try:
+            with mock.patch.object(cli, "Integration", return_value=self.app), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                code = cli.main(["answer", *argv])
+            return code, out.getvalue(), err.getvalue()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+            self.app.block = worker
+
+    def relayed(self):
+        """The one message sent to the driver, not the human: (args, body, request id)."""
+        sends = [(args, body) for args, env, body in self.sent if args[0] == "send" and "--notify" not in args]
+        self.assertEqual(len(sends), 1)
+        args, body = sends[0]
+        return args, body, re.search(r"rex-agents answer helper (\S+) allow", body).group(1)
+
+    def decision(self, result):
+        output = result["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "PermissionRequest")
+        return output["decision"]
+
+    def requests(self):
+        return sorted(p.name for p in (self.home/".local/state/rex-agents/requests").rglob("*.json"))
+
+    def test_driver_gets_the_full_prompt_and_its_allow_lets_the_worker_proceed(self):
+        command = "rm -rf " + " ".join(f"/tmp/build-{n}" for n in range(60))
+        def driver_turn(seconds):
+            args, body, request = self.relayed()
+            self.assertEqual(self.answer("helper", request, "allow")[0], 0)
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            result = self.app.hook("claude-code", "PermissionRequest", {
+                "session_id": "s1", "tool_name": "Bash", "cwd": "/work", "tool_input": {"command": command}})
+        self.assertEqual(self.decision(result), {"behavior": "allow"})
+        args, body, request = self.relayed()
+        self.assertEqual(args, ["send", "juan/driver", "--from", "claude-code:s1"])
+        self.assertIn(command, body)
+        self.assertIn("Bash", body)
+        self.assertIn("/work", body)
+        self.assertIn(f"rex-agents answer helper {request} deny --reason", body)
+        self.assertRegex(request, "^[0-9a-f]{32}$")
+        self.assertEqual(self.requests(), [])
+
+    def test_deny_carries_the_drivers_reason_to_the_worker(self):
+        def driver_turn(seconds):
+            request = self.relayed()[2]
+            self.answer("helper", request, "deny", "--reason", "use the scratch dir")
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            result = self.app.hook("claude-code", "PermissionRequest", {
+                "session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}})
+        decision = self.decision(result)
+        self.assertEqual(decision["behavior"], "deny")
+        self.assertIn("use the scratch dir", decision["message"])
+        self.assertEqual(self.requests(), [])
+
+    def test_no_answer_in_time_leaves_the_prompt_and_pops_it_up_as_before(self):
+        os.environ["REX_AGENTS_PERMISSION_WAIT"] = "2"
+        clock = itertools.count(0, 0.5)
+        with mock.patch.object(core.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertIsNone(self.prompt())
+        request = self.relayed()[2]
+        self.assertEqual(self.sent[-1][0], ["send", "juan", "--notify", "--from", "claude-code:s1"])
+        self.assertIn("helper is waiting", self.sent[-1][2])
+        self.assertEqual(self.requests(), [])
+        code, out, err = self.answer("helper", request, "allow")
+        self.assertEqual(code, 1)
+        self.assertIn("No pending permission request", err)
+
+    def test_only_the_owning_driver_can_answer(self):
+        results = []
+        def driver_turn(seconds):
+            request = self.relayed()[2]
+            results.append(self.answer("helper", request, "allow", identity="intruder"))
+            results.append(self.answer("helper", request, "deny"))
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            result = self.app.hook("claude-code", "PermissionRequest", {
+                "session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}})
+        self.assertEqual(results[0][0], 1)
+        self.assertIn("No pending permission request", results[0][2])
+        self.assertEqual(self.decision(result)["behavior"], "deny")
+
+    def test_a_worker_carrying_its_drivers_id_cannot_answer(self):
+        results = []
+        def driver_turn(seconds):
+            if not results:
+                results.append(self.answer("helper", self.relayed()[2], "allow", pane=self.app.block))
+        os.environ["REX_AGENTS_PERMISSION_WAIT"] = "2"
+        clock = itertools.count(0, 0.5)
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn), \
+                mock.patch.object(core.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertIsNone(self.app.hook("claude-code", "PermissionRequest", {"session_id": "s1", "tool_name": "Bash"}))
+        self.assertEqual(results[0][0], 1)
+        self.assertIn("Workers cannot answer", results[0][2])
+
+    def test_requests_live_beside_the_record_the_driver_launched(self):
+        # The pane's environment names another state directory; the record's path names the driver's.
+        record = self.app.record(ME, "helper")
+        os.environ.update(REX_AGENTS_RECORD=str(record), XDG_STATE_HOME=str(self.tmp/"pane-state"))
+        def driver_turn(seconds):
+            os.environ.pop("XDG_STATE_HOME")
+            self.answer("helper", self.relayed()[2], "allow")
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            result = self.app.hook("claude-code", "PermissionRequest", {"session_id": "s1", "tool_name": "Bash"})
+        self.assertEqual(self.decision(result), {"behavior": "allow"})
+
+    def test_an_answer_that_lands_after_the_hook_gave_up_is_refused(self):
+        request = "b" * 32
+        folder = self.home/".local/state/rex-agents/requests"/ME
+        core.atomic(folder/f"{request}.json", {"request": request, "worker": "helper"})
+        real = core.atomic
+        def atomic(path, value):
+            real(path, value)
+            (folder/f"{request}.json").unlink()  # the hook's deadline passed meanwhile
+        with mock.patch.object(core, "atomic", side_effect=atomic):
+            code, out, err = self.answer("helper", request, "allow")
+        self.assertEqual(code, 1)
+        self.assertIn("No pending permission request", err)
+        self.assertEqual(self.requests(), [])
+
+    def test_a_relay_reason_keeps_refusing_falls_back_within_the_grace(self):
+        run = self.run.side_effect
+        def refuse(argv, **kw):
+            if argv[1] == "send" and "--notify" not in argv:
+                raise CommandError("this session isn't registered with Reason Network")
+            return run(argv, **kw)
+        self.run.side_effect = refuse
+        clock = itertools.count(0, 1)
+        with mock.patch.object(core.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertIsNone(self.prompt())
+        self.assertEqual(self.sent[-1][0], ["send", "juan", "--notify", "--from", "claude-code:s1"])
+        self.assertLess(next(clock), core.SEND_GRACE + 5)
+
+    def test_long_non_command_input_is_capped_but_a_command_is_not(self):
+        def driver_turn(seconds):
+            self.answer("helper", self.relayed()[2], "allow")
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            self.app.hook("claude-code", "PermissionRequest", {"session_id": "s1", "tool_name": "Write",
+                          "tool_input": {"file_path": "/w/big.txt", "content": "x" * 100000}})
+        body = self.relayed()[1]
+        self.assertIn("/w/big.txt", body)
+        self.assertLess(len(body), 5000)
+
+    def test_a_record_that_is_not_an_object_pops_up_as_before(self):
+        core.atomic(self.app.record(ME, "helper"), [])
+        self.assertIsNone(self.prompt())
+        self.assertEqual(self.sent[-1][0], ["send", "juan", "--notify", "--from", "claude-code:s1"])
+
+    def test_a_stale_verdict_is_ignored(self):
+        os.environ["REX_AGENTS_PERMISSION_WAIT"] = "2"
+        clock = itertools.count(0, 0.5)
+        def driver_turn(seconds):
+            request = self.relayed()[2]
+            folder = self.home/".local/state/rex-agents/requests"/ME
+            core.atomic(folder/"OLDOLDOLDOLDOLDOLDOLD.verdict.json", {"request": "OLDOLDOLDOLDOLDOLDOLD", "behavior": "allow"})
+            core.atomic(folder/f"{request}.verdict.json", {"request": "OLDOLDOLDOLDOLDOLDOLD", "behavior": "allow"})
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn), \
+                mock.patch.object(core.time, "monotonic", side_effect=lambda: next(clock)):
+            result = self.app.hook("claude-code", "PermissionRequest", {
+                "session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}})
+        self.assertIsNone(result)
+        self.assertEqual(self.sent[-1][0], ["send", "juan", "--notify", "--from", "claude-code:s1"])
+
+    def test_request_files_are_user_only(self):
+        modes = []
+        def driver_turn(seconds):
+            request = self.relayed()[2]
+            folder = self.home/".local/state/rex-agents/requests"/ME
+            self.answer("helper", request, "allow")
+            modes.extend(oct(p.stat().st_mode & 0o777) for p in (folder, folder/f"{request}.json",
+                                                                   folder/f"{request}.verdict.json"))
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            self.app.hook("claude-code", "PermissionRequest", {"session_id": "s1", "tool_name": "Bash"})
+        self.assertEqual(modes, ["0o700", "0o600", "0o600"])
+
+    def test_subagent_prompt_names_the_subagent(self):
+        def driver_turn(seconds):
+            self.answer("helper", self.relayed()[2], "allow")
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            result = self.app.hook("claude-code", "PermissionRequest", {
+                "session_id": "s1", "agent_id": "a1b2", "agent_type": "general-purpose", "tool_name": "Bash",
+                "tool_input": {"command": "rm -rf build"}})
+        self.assertEqual(self.decision(result), {"behavior": "allow"})
+        self.assertIn("subagent general-purpose (a1b2)", self.relayed()[1])
+
+    def test_human_launched_codex_and_unrecorded_workers_pop_up_as_before(self):
+        cases = [("claude-code", "rex-agents:-:helper", None),
+                 ("codex", f"rex-agents:{ME}:helper", None),
+                 ("claude-code", f"rex-agents:{ME}:helper", {"kind": "claude", "id": "s1"}),
+                 ("claude-code", f"rex-agents:{ME}:helper", {"kind": "claude", "driver": "claude-code:someone-else"})]
+        for kind, label, record in cases:
+            self.sent.clear()
+            self.app.sessions["session:a"][-1]["label"] = label
+            if record:
+                core.atomic(self.app.record(ME, "helper"), record)
+            self.assertIsNone(self.app.hook(kind, "PermissionRequest", {"session_id": "s1", "tool_name": "Bash"}))
+            self.assertEqual([args for args, env, body in self.sent if args[0] == "send"],
+                             [["send", "juan", "--notify", "--from", f"{kind}:s1"]])
+
+    def test_relay_retries_until_a_new_worker_registers_with_reason(self):
+        run = self.run.side_effect
+        refusals = ["unregistered"]
+        def flaky(argv, **kw):
+            if argv[1] == "send" and refusals:
+                raise CommandError(refusals.pop())
+            return run(argv, **kw)
+        self.run.side_effect = flaky
+        def driver_turn(seconds):
+            sends = [args for args, env, body in self.sent if args[0] == "send"]
+            if sends:
+                self.answer("helper", self.relayed()[2], "allow")
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            result = self.app.hook("claude-code", "PermissionRequest", {"session_id": "s1", "tool_name": "Bash"})
+        self.assertEqual(self.decision(result), {"behavior": "allow"})
+
+    def test_a_failed_relay_pops_up_as_before(self):
+        os.environ["REX_AGENTS_PERMISSION_WAIT"] = "soon"
+        self.assertIsNone(self.prompt())
+        self.assertEqual([args for args, env, body in self.sent if args[0] == "send"],
+                         [["send", "juan", "--notify", "--from", "claude-code:s1"]])
+
+    def test_driver_missing_from_reason_pops_up_as_before(self):
+        core.atomic(self.app.record(ME, "helper"), {"kind": "claude", "driver": "claude-code:drv"})
+        self.run.side_effect = lambda argv, **kw: (self.sent.append((argv[1:], kw.get("env"), kw.get("stdin")))
+                                                   or json.dumps({"person": "juan", "sessions": []}))
+        self.assertIsNone(self.prompt())
+        self.assertEqual([args for args, env, body in self.sent if args[0] == "send"],
+                         [["send", "juan", "--notify", "--from", "claude-code:s1"]])
+
+    def test_answer_validates_before_writing(self):
+        for argv in (["bad name!", "a" * 32, "allow"], ["helper", "../escape", "allow"],
+                     ["helper", "a" * 32, "maybe"], ["helper", "a" * 32, "allow", "--reason", "why"]):
+            with contextlib.suppress(SystemExit):
+                self.assertNotEqual(self.answer(*argv)[0], 0)
+        self.assertEqual(self.requests(), [])
+        os.environ.clear()
+        os.environ["HOME"] = str(self.home)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(cli.main(["answer", "helper", "a" * 32, "allow"]), 1)
+        self.assertIn("native conversation identity", err.getvalue())
+
+
 class InstallTests(Base):
     def setUp(self):
         super().setUp()
@@ -1727,6 +2003,12 @@ class InstallTests(Base):
         self.assertEqual(self.ours(self.codex), {"SessionStart": [None], "PreToolUse": ["mcp__reason_network__ask_user"],
                                                  "PermissionRequest": [None]})
         self.assertNotIn(str(CLI), self.claude.read_text() + self.codex.read_text())
+        timeouts = {event: group["hooks"][0]["timeout"] for event, groups in claude["hooks"].items() for group in groups
+                    if group["hooks"][0]["command"].startswith("rex-agents _hook ")}
+        self.assertGreater(timeouts.pop("PermissionRequest"), core.MAX_PERMISSION_WAIT)
+        self.assertEqual(set(timeouts.values()), {15})
+        self.assertEqual({h["timeout"] for groups in core.read(self.codex)["hooks"].values() for g in groups
+                          for h in g["hooks"]}, {15})
         self.assertEqual(self.init.read_text(), "x = 1\n")
         self.assertFalse((self.init.parent/"rex_agents.lua").exists())
         self.assertEqual((self.home/".local/bin/rex-agents").resolve(), CLI.resolve())

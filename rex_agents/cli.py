@@ -53,6 +53,11 @@ def parser():
     status.add_argument("--all", action="store_true", help="List every live worker in every session, with its owner")
     wait = commands.add_parser("wait", help="Block until one of this driver's workers ends, then print how")
     wait.add_argument("--name", required=True)
+    answer = commands.add_parser("answer", help="Allow or deny a permission prompt one of your workers relayed to you")
+    answer.add_argument("name")
+    answer.add_argument("request")
+    answer.add_argument("behavior", choices=("allow", "deny"))
+    answer.add_argument("--reason", help="Why you deny it; the worker reads this")
     commands.add_parser("install")
     commands.add_parser("uninstall")
     hook = commands.add_parser("_hook", help=argparse.SUPPRESS)
@@ -88,6 +93,8 @@ def main(argv=None):
             return int("unreachable" in result)
         elif args.command == "wait":
             result = app.wait(args.name)
+        elif args.command == "answer":
+            result = app.answer(args.name, args.request, args.behavior, args.reason)
         elif args.command in ("install", "uninstall"):
             result = install(remove=args.command == "uninstall")
         elif args.command == "_hook":
