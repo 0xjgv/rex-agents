@@ -1412,6 +1412,65 @@ class ResumeTests(Base):
         self.app.block = driver
         self.assertEqual(self.record("w1")["id"], "new")
 
+    def test_resume_refuses_an_empty_anchor_or_label_on_any_host(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        self.app.on("mini").drop(self.launch("w2", host="mini")["block_ids"][0])
+        for name, kw, error in (("w1", dict(beside=""), "Worker name"), ("w2", dict(new_session=""), "Session label"),
+                                ("w2", dict(beside=""), "Worker name")):
+            record, requests = self.record(name), len(self.app.requests)
+            with self.subTest(name=name, kw=kw), self.assertRaisesRegex(Error, error):
+                self.app.resume(name, **kw)
+            self.assertEqual((self.record(name), len(self.app.requests)), (record, requests))
+
+    def test_resume_does_not_save_its_placement_over_a_fresh_launch(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        launch = self.app.launch
+
+        def relaunched(*args, **kw):
+            # The resumed pane ends and a fresh launch takes the name before resume saves the placement.
+            result = launch(*args, **kw)
+            self.app.drop(result["block_ids"][0])
+            core.atomic(self.app.record(ME, "w1"), dict(self.record("w1"), launched_at="later", tab=True))
+            return result
+
+        with mock.patch.object(self.app, "launch", side_effect=relaunched):
+            with self.assertRaisesRegex(Error, "w1 resumed in .*a new launch replaced its record"):
+                self.app.resume("w1", new_session="play")
+        self.assertEqual((self.record("w1")["tab"], self.record("w1")["new_session"]), (True, False))
+
+    def test_resume_that_cannot_reread_its_record_names_the_running_worker(self):
+        self.agent()
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        launch = self.app.launch
+
+        def corrupted(*args, **kw):
+            result = launch(*args, **kw)
+            self.app.record(ME, "w1").write_text("{")
+            return result
+
+        with mock.patch.object(self.app, "launch", side_effect=corrupted):
+            with self.assertRaisesRegex(Error, "w1 resumed in session:.*keeps the old placement"):
+                self.app.resume("w1", new_session="play")
+
+    def test_resume_beside_an_anchor_on_an_unreachable_host_says_so(self):
+        self.agent()
+        self.launch("lead", host="mini")
+        self.app.on("mini").drop(self.launch("helper", beside="lead", host="mini")["block_ids"][0])
+        self.app.offline.add("mini")
+        with self.assertRaisesRegex(Error, "mini does not answer"):
+            self.app.resume("helper")
+
+    def test_session_start_leaves_no_lock_where_no_record_is(self):
+        self.agent()
+        block = self.launch("w1")["block_ids"][0]
+        record = self.app.record(ME, "w1")
+        record.unlink()
+        self.app.block = block
+        self.app.hook("claude-code", "SessionStart", {"session_id": "new"})
+        self.assertEqual(list(record.parent.iterdir()), [])
+
     def test_cli_resume_takes_one_placement(self):
         self.agent()
         lead = self.launch("lead", tab=True)["block_ids"][0]

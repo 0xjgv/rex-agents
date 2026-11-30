@@ -333,9 +333,10 @@ class Integration:
                     # learns each here. The hook stays quiet: a failed write leaves resume without an ID.
                     with contextlib.suppress(Error, OSError):
                         record = Path(os.environ[RECORD]) if RECORD in os.environ else self.record(*worker)
-                        with record_lock(record):
-                            if (data := read(record)) and kind.startswith(str(data.get("kind"))):
-                                atomic(record, dict(data, id=native_id))
+                        # A remote worker's record path names the driver's machine, so lock only one that exists.
+                        if (data := read(record)) and kind.startswith(str(data.get("kind"))):
+                            with record_lock(record):
+                                atomic(record, dict(read(record, data), id=native_id))
                     context = KEEP_NAME if worker[0] == HUMAN else f"{KEEP_NAME}\n\n{OWNER}"
                     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
             return
@@ -616,14 +617,14 @@ class Integration:
         """Open a worker, on the Rex server host if given; with resume, the native conversation ID its record holds,
         reopen that conversation."""
         given = locals()
-        if not re.fullmatch(NAME, name):
+        if not all(re.fullmatch(NAME, n) for n in (name, *([beside] if beside is not None else ()))):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
         if host is not None:
             if not re.fullmatch(HOST, host):
                 raise Error("Invalid --host: expected a `rex hosts` label or a Rex server address")
             if tab:
                 raise Error("--tab opens a tab in your own session; with --host, use --new-session, --group, or --with")
-            if not (new_session or group or beside):
+            if new_session is False and group is None and beside is None:
                 new_session = True  # a session of its own on that host, named after it
         # Bare --new-session names the session after the worker; a label lets several workers share one.
         session_label = name if new_session is True else new_session
@@ -847,21 +848,28 @@ class Integration:
         placed = tab or beside is not None or new_session is not False
         if placed:
             flags.update(placement)
-        # A recorded --with anchor that has ended, or that runs on another server now, gives way to the record's
-        # session label; the default placement would be the caller's own tab.
-        elif flags["beside"] and not any(w["name"] == flags["beside"] and w.get("host") == flags["host"]
-                                         for w in self.status()["workers"]):
-            if not flags["new_session"]:
-                raise Error(f"Worker {name} opened beside {flags['beside']}, but {flags['beside']} has ended; resume it with "
-                            f"--with WORKER, --new-session [LABEL], or --tab")
-            flags["beside"] = None
+        elif flags["beside"]:
+            # A recorded --with anchor that has ended, or that runs on another server now, gives way to the record's
+            # session label; the default placement would be the caller's own tab.
+            live = self.status()
+            if not any(w["name"] == flags["beside"] and w.get("host") == flags["host"] for w in live["workers"]):
+                if any(u["host"] == flags["host"] for u in live.get("unreachable", ())):
+                    raise Error(f"Worker {name} opened beside {flags['beside']} on {flags['host']}, and "
+                                f"{flags['host']} does not answer")
+                if not flags["new_session"]:
+                    raise Error(f"Worker {name} opened beside {flags['beside']}, but {flags['beside']} has ended; "
+                                f"resume it with --with WORKER, --new-session [LABEL], or --tab")
+                flags["beside"] = None
         result = self.launch(name, task=task, resume=data["id"], **flags)
         if placed:
             # Only now, so a failed resume leaves the last real placement; reread to keep the hook's conversation ID.
+            # launch.lock keeps a fresh launch of this name from replacing the record meanwhile.
             try:
-                with record_lock(path):
-                    atomic(path, dict(read(path) or data, **placement))
-            except OSError as exc:
+                with self.lock(), record_lock(path):
+                    if (now := read(path)) is None or now.get("launched_at") != data.get("launched_at"):
+                        raise Error("a new launch replaced its record")
+                    atomic(path, dict(now, **placement))
+            except (Error, OSError) as exc:
                 raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its record "
                             f"at {path} keeps the old placement: {exc}") from exc
         return result
