@@ -11,6 +11,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -268,7 +269,7 @@ class Integration:
         self.server = server or os.environ.get("REX_SERVER")
         self.session = session or os.environ.get("REX_SESSION")
         self.block = block or os.environ.get("REX_BLOCK")
-        self.locking = False  # holding launch.lock, which resume keeps across its launch
+        self.locking = None  # the thread holding launch.lock, which resume keeps across its launch
 
     def rex(self, *args, stdin=None, timeout=12):
         # Rex's --timeout limits connecting and each request, never a stream; timeout=None lets `rex wait` run on.
@@ -614,15 +615,15 @@ class Integration:
 
     @contextlib.contextmanager
     def lock(self):
-        if self.locking:
+        if self.locking == threading.get_ident():
             yield
             return
         with locked(self.cache/"launch.lock"):
-            self.locking = True
+            self.locking = threading.get_ident()
             try:
                 yield
             finally:
-                self.locking = False
+                self.locking = None
 
     def launch(self, name, cwd, model, task=None, effort=None, tab=False, beside=None, new_session=False,
                env=None, permission_mode=None, disallowed_tools=None, group=None, append_system_prompt=None,
@@ -865,7 +866,9 @@ class Integration:
             if placed:
                 flags.update(placement)
             try:
-                result = self.launch(name, task=task, resume=data["id"], **flags)
+                # A recorded label is only the fallback for a recorded anchor, so a live anchor takes the worker.
+                result = self.launch(name, task=task, resume=data["id"],
+                                     **(dict(flags, new_session=False) if flags["beside"] else flags))
             except NoAnchor:
                 # A recorded --with anchor that has ended, or that runs on another server now, gives way to the
                 # record's session label; the default placement would be the caller's own tab.
@@ -884,7 +887,7 @@ class Integration:
                         atomic(path, dict(read(path) or data, **placement))
                 except (Error, OSError) as exc:
                     raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its "
-                                f"record at {path} keeps the old placement: {exc}") from exc
+                                f"new placement was not saved to {path}: {exc}") from exc
         return result
 
     def status(self, every=False):

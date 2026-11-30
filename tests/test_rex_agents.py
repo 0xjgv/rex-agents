@@ -1394,7 +1394,7 @@ class ResumeTests(Base):
         self.agent()
         self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
         with mock.patch.object(core, "atomic", side_effect=OSError("disk full")):
-            with self.assertRaisesRegex(Error, "w1 resumed in session:n.*block:.*disk full"):
+            with self.assertRaisesRegex(Error, "w1 resumed in session:n.*block:.*not saved.*disk full"):
                 self.app.resume("w1", new_session="play")
 
     def test_session_start_waits_for_a_resume_saving_its_placement(self):
@@ -1454,7 +1454,7 @@ class ResumeTests(Base):
             return result
 
         with mock.patch.object(self.app, "launch", side_effect=corrupted):
-            with self.assertRaisesRegex(Error, "w1 resumed in session:.*keeps the old placement"):
+            with self.assertRaisesRegex(Error, "w1 resumed in session:.*its new placement was not saved"):
                 self.app.resume("w1", new_session="play")
 
     def test_resume_beside_an_anchor_on_an_unreachable_host_reports_the_rex_error(self):
@@ -1480,17 +1480,45 @@ class ResumeTests(Base):
         lead = self.launch("lead", tab=True)["block_ids"][0]
         self.app.drop(self.launch("helper", beside="lead")["block_ids"][0])
         core.atomic(self.app.record(ME, "helper"), dict(self.record("helper"), new_session="play"))
-        status = self.app.status
+        # A live anchor wins over the fallback label, even one two sessions share.
+        for session in ("session:p1", "session:p2"):
+            self.app.names[session] = "play"
+            self.app.add(session)
+        helper = self.app.resume("helper")["block_ids"][0]
+        self.assertEqual(self.app.requests[-1]["anchor_id"], lead)
+        self.app.drop(helper)
+        del self.app.names["session:p2"], self.app.sessions["session:p2"]
+        panes, dropped = self.app.panes, []
 
-        def ending():
-            # The lead is alive when resume looks, and gone by the time launch lists the panes.
-            seen = status()
-            self.app.drop(lead)
-            return seen
+        def ending(*args, **kw):
+            # The lead ends just before launch lists the panes.
+            if not dropped:
+                self.app.drop(lead)
+                dropped.append(lead)
+            return panes(*args, **kw)
 
-        with mock.patch.object(self.app, "status", side_effect=ending):
+        creates = len([c for c in self.app.calls if c[:3] == ("api", "call", "session.create")])
+        with mock.patch.object(self.app, "panes", side_effect=ending):
             self.app.resume("helper")
-        self.assertEqual((self.app.calls[-1], self.app.requests[-1]["label"]), (("api", "call", "session.create", "-"), "play"))
+        self.assertEqual(dropped, [lead])
+        self.assertEqual(len([c for c in self.app.calls if c[:3] == ("api", "call", "session.create")]), creates)
+        self.assertEqual((self.app.calls[-1], self.app.requests[-1]["session_id"]),
+                         (("api", "call", "session.new_window", "-"), "session:p1"))
+
+    def test_lock_is_reentrant_only_on_its_own_thread(self):
+        entered = []
+
+        def enter():
+            with self.app.lock():
+                entered.append(True)
+
+        with self.app.lock():
+            other = threading.Thread(target=enter)
+            other.start()
+            other.join(0.3)
+            self.assertEqual(entered, [])
+        other.join(5)
+        self.assertEqual(entered, [True])
 
     def test_cli_resume_takes_one_placement(self):
         self.agent()
