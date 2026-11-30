@@ -264,6 +264,7 @@ class Integration:
         self.server = server or os.environ.get("REX_SERVER")
         self.session = session or os.environ.get("REX_SESSION")
         self.block = block or os.environ.get("REX_BLOCK")
+        self.locking = False  # holding launch.lock, which resume keeps across its launch
 
     def rex(self, *args, stdin=None, timeout=12):
         # Rex's --timeout limits connecting and each request, never a stream; timeout=None lets `rex wait` run on.
@@ -336,7 +337,8 @@ class Integration:
                         # A remote worker's record path names the driver's machine, so lock only one that exists.
                         if (data := read(record)) and kind.startswith(str(data.get("kind"))):
                             with record_lock(record):
-                                atomic(record, dict(read(record, data), id=native_id))
+                                if (data := read(record)) and kind.startswith(str(data.get("kind"))):
+                                    atomic(record, dict(data, id=native_id))
                     context = KEEP_NAME if worker[0] == HUMAN else f"{KEEP_NAME}\n\n{OWNER}"
                     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
             return
@@ -608,8 +610,15 @@ class Integration:
 
     @contextlib.contextmanager
     def lock(self):
-        with locked(self.cache/"launch.lock"):
+        if self.locking:
             yield
+            return
+        with locked(self.cache/"launch.lock"):
+            self.locking = True
+            try:
+                yield
+            finally:
+                self.locking = False
 
     def launch(self, name, cwd, model, task=None, effort=None, tab=False, beside=None, new_session=False,
                env=None, permission_mode=None, disallowed_tools=None, group=None, append_system_prompt=None,
@@ -763,10 +772,11 @@ class Integration:
             if not resume:
                 # Written before the pane opens, so a Codex worker's SessionStart hook finds it. Relaunching overwrites it.
                 flags = {k: given[k] for k in RECORDED}
-                atomic(self.record(me, name), dict(
-                    flags, kind=kind, id=native_id, cwd=str(directory), env=["".join(e) for e in env],
-                    driver=identity and ":".join(identity),
-                    launched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+                with record_lock(self.record(me, name)):
+                    atomic(self.record(me, name), dict(
+                        flags, kind=kind, id=native_id, cwd=str(directory), env=["".join(e) for e in env],
+                        driver=identity and ":".join(identity),
+                        launched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
             if host is None:
                 # The caller's PATH goes first, as `rex split` sends it.
                 options = dict(command=argv, cwd=str(directory),
@@ -857,21 +867,22 @@ class Integration:
                     raise Error(f"Worker {name} opened beside {flags['beside']} on {flags['host']}, and "
                                 f"{flags['host']} does not answer")
                 if not flags["new_session"]:
+                    options = "--with WORKER or --new-session [LABEL]" if flags["host"] else \
+                        "--with WORKER, --new-session [LABEL], or --tab"
                     raise Error(f"Worker {name} opened beside {flags['beside']}, but {flags['beside']} has ended; "
-                                f"resume it with --with WORKER, --new-session [LABEL], or --tab")
+                                f"resume it with {options}")
                 flags["beside"] = None
-        result = self.launch(name, task=task, resume=data["id"], **flags)
-        if placed:
-            # Only now, so a failed resume leaves the last real placement; reread to keep the hook's conversation ID.
-            # launch.lock keeps a fresh launch of this name from replacing the record meanwhile.
-            try:
-                with self.lock(), record_lock(path):
-                    if (now := read(path)) is None or now.get("launched_at") != data.get("launched_at"):
-                        raise Error("a new launch replaced its record")
-                    atomic(path, dict(now, **placement))
-            except (Error, OSError) as exc:
-                raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its record "
-                            f"at {path} keeps the old placement: {exc}") from exc
+        # launch.lock, held from the pane opening to the save, keeps another launch or resume of this name out.
+        with self.lock():
+            result = self.launch(name, task=task, resume=data["id"], **flags)
+            if placed:
+                # Only now, so a failed resume leaves the last real placement; reread for the hook's conversation ID.
+                try:
+                    with record_lock(path):
+                        atomic(path, dict(read(path) or data, **placement))
+                except (Error, OSError) as exc:
+                    raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its "
+                                f"record at {path} keeps the old placement: {exc}") from exc
         return result
 
     def status(self, every=False):

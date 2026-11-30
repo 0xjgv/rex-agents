@@ -1423,22 +1423,25 @@ class ResumeTests(Base):
                 self.app.resume(name, **kw)
             self.assertEqual((self.record(name), len(self.app.requests)), (record, requests))
 
-    def test_resume_does_not_save_its_placement_over_a_fresh_launch(self):
+    def test_resume_holds_the_launch_lock_until_it_saves_its_placement(self):
         self.agent()
         self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
-        launch = self.app.launch
+        launch, held = self.app.launch, []
 
-        def relaunched(*args, **kw):
-            # The resumed pane ends and a fresh launch takes the name before resume saves the placement.
+        def probe(*args, **kw):
+            # No other launch or resume of this name may run between the pane opening and the placement save.
             result = launch(*args, **kw)
-            self.app.drop(result["block_ids"][0])
-            core.atomic(self.app.record(ME, "w1"), dict(self.record("w1"), launched_at="later", tab=True))
+            with open(self.app.cache/"launch.lock", "a") as other:
+                try:
+                    core.fcntl.flock(other, core.fcntl.LOCK_EX | core.fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
             return result
 
-        with mock.patch.object(self.app, "launch", side_effect=relaunched):
-            with self.assertRaisesRegex(Error, "w1 resumed in .*a new launch replaced its record"):
-                self.app.resume("w1", new_session="play")
-        self.assertEqual((self.record("w1")["tab"], self.record("w1")["new_session"]), (True, False))
+        with mock.patch.object(self.app, "launch", side_effect=probe):
+            self.app.resume("w1", new_session="play")
+        self.assertEqual((held, self.record("w1")["new_session"]), ([True], "play"))
 
     def test_resume_that_cannot_reread_its_record_names_the_running_worker(self):
         self.agent()
@@ -1467,6 +1470,7 @@ class ResumeTests(Base):
         block = self.launch("w1")["block_ids"][0]
         record = self.app.record(ME, "w1")
         record.unlink()
+        record.with_name("w1.json.lock").unlink()  # as on a remote host, where launch wrote neither
         self.app.block = block
         self.app.hook("claude-code", "SessionStart", {"session_id": "new"})
         self.assertEqual(list(record.parent.iterdir()), [])
@@ -1699,7 +1703,7 @@ class HostTests(Base):
         # A lead that now runs on the driver's server is no anchor on mini.
         self.app.cleanup()
         self.launch("lead")
-        with self.assertRaisesRegex(Error, "lead has ended"):
+        with self.assertRaisesRegex(Error, r"lead has ended; resume it with --with WORKER or --new-session \[LABEL\]$"):
             self.app.resume("helper")
         self.app.resume("helper", new_session=True)
         self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))
