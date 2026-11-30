@@ -1294,7 +1294,7 @@ class ResumeTests(Base):
         self.app.drop(lead)
         self.app.drop(helper)
         requests = len(self.app.requests)
-        with self.assertRaisesRegex(Error, "lead has ended.*--with WORKER, --new-session \\[LABEL\\], or --tab"):
+        with self.assertRaisesRegex(Error, "no pane of yours named lead on this server.*--with WORKER, --new-session \\[LABEL\\], or --tab"):
             self.app.resume("helper")
         self.assertEqual(len(self.app.requests), requests)
         # A record that also names a session label reopens there instead.
@@ -1519,6 +1519,26 @@ class ResumeTests(Base):
             self.assertEqual(entered, [])
         other.join(5)
         self.assertEqual(entered, [True])
+
+    def test_resume_refuses_two_placements_and_never_restores_a_deleted_record(self):
+        self.agent()
+        self.launch("lead", tab=True)
+        self.app.drop(self.launch("w1", tab=True)["block_ids"][0])
+        record, requests = self.record("w1"), len(self.app.requests)
+        with self.assertRaisesRegex(Error, "one placement"):
+            self.app.resume("w1", beside="lead", new_session="play")
+        self.assertEqual((self.record("w1"), len(self.app.requests)), (record, requests))
+        launch = self.app.launch
+
+        def uninstalled(*args, **kw):
+            result = launch(*args, **kw)
+            self.app.record(ME, "w1").unlink()
+            return result
+
+        with mock.patch.object(self.app, "launch", side_effect=uninstalled):
+            with self.assertRaisesRegex(Error, "w1 resumed in .*not saved"):
+                self.app.resume("w1", new_session="play")
+        self.assertFalse(self.app.record(ME, "w1").exists())
 
     def test_cli_resume_takes_one_placement(self):
         self.agent()
@@ -1748,7 +1768,7 @@ class HostTests(Base):
         # A lead that now runs on the driver's server is no anchor on mini.
         self.app.cleanup()
         self.launch("lead")
-        with self.assertRaisesRegex(Error, r"lead has ended; resume it with --with WORKER or --new-session \[LABEL\]$"):
+        with self.assertRaisesRegex(Error, r"no pane of yours named lead on mini; resume it with --with WORKER or --new-session \[LABEL\]$"):
             self.app.resume("helper")
         self.app.resume("helper", new_session=True)
         self.assertEqual(self.app.calls[-1], ("api", "call", "session.create", "-"))

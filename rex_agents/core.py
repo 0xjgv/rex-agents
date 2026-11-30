@@ -847,6 +847,11 @@ class Integration:
         given, which the record then keeps."""
         if not re.fullmatch(NAME, name):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
+        # An explicit empty label still counts as given, so launch refuses it.
+        given = [bool(tab), beside is not None, new_session is not False]
+        if sum(given) > 1:
+            raise Error("Give resume one placement: --tab, --with, or --new-session")
+        placed = any(given)
         me = owner(native_identity())
         # launch.lock, held from reading the record to saving it, keeps another launch or resume of this name out.
         with self.lock():
@@ -861,8 +866,6 @@ class Integration:
                 raise Error(f"Worker {name}'s record at {path} has no conversation ID yet; its SessionStart hook sets it")
             flags = {k: data.get(k) for k in RECORDED}
             placement = dict(tab=tab, beside=beside, new_session=new_session, group=None)
-            # An explicit empty label still counts as given, so launch refuses it.
-            placed = tab or beside is not None or new_session is not False
             if placed:
                 flags.update(placement)
             try:
@@ -877,14 +880,16 @@ class Integration:
                 if not flags["new_session"]:
                     options = "--with WORKER or --new-session [LABEL]" if flags["host"] else \
                         "--with WORKER, --new-session [LABEL], or --tab"
-                    raise Error(f"Worker {name} opened beside {flags['beside']}, but {flags['beside']} has ended; "
-                                f"resume it with {options}") from None
+                    raise Error(f"Worker {name} opened beside {flags['beside']}, but there is no pane of yours named "
+                                f"{flags['beside']} on {flags['host'] or 'this server'}; resume it with {options}") from None
                 result = self.launch(name, task=task, resume=data["id"], **dict(flags, beside=None))
             if placed:
                 # Only now, so a failed resume leaves the last real placement; reread for the hook's conversation ID.
                 try:
                     with record_lock(path):
-                        atomic(path, dict(read(path) or data, **placement))
+                        if (now := read(path)) is None:  # uninstall removed it, environment values included
+                            raise Error("the record is gone")
+                        atomic(path, dict(now, **placement))
                 except (Error, OSError) as exc:
                     raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its "
                                 f"new placement was not saved to {path}: {exc}") from exc
