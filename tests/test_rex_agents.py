@@ -1261,9 +1261,13 @@ class ResumeTests(Base):
             self.app.resume("w1")
         block = self.launch("w1", model="gpt-6.1-sol")["block_ids"][0]
         self.app.block, driver = block, self.app.block
+        # Claude's print-child markers, say from `--env`, do not stop a Codex worker learning its own ID.
+        os.environ["CLAUDE_CODE_ENTRYPOINT"], os.environ["CLAUDE_CODE_SESSION_ATTENDED"] = "sdk-cli", "0"
         self.app.hook("codex", "SessionStart", {"session_id": "cx-1"})
+        del os.environ["CLAUDE_CODE_ENTRYPOINT"], os.environ["CLAUDE_CODE_SESSION_ATTENDED"]
         self.app.block = driver
         self.assertEqual(self.record("w1")["id"], "cx-1")
+        self.assertIsNotNone(core.read(self.app.locator(("codex", "cx-1"))))
         # The pane's environment may move the state directory; the record path the launch passed still wins.
         os.environ[core.RECORD] = str(self.app.record(ME, "w1"))
         self.app.block, self.app.state, state = block, self.tmp/"elsewhere", self.app.state
@@ -1286,6 +1290,30 @@ class ResumeTests(Base):
         self.app.hook("codex", "SessionStart", {"session_id": "other-harness"})
         self.app.block = driver
         self.assertEqual(self.record("w1")["id"], "after-clear")
+
+    def test_claude_print_child_in_a_worker_pane_leaves_record_and_locator_alone(self):
+        self.agent()
+        block = self.launch("w1")["block_ids"][0]
+        pinned = self.record("w1")["id"]
+        self.app.block, driver = block, self.app.block
+        # A `claude -p` run from the worker's Bash tool inherits the pane's REX_BLOCK; Claude marks it sdk-cli and
+        # unattended, and keeps an entrypoint it inherited other than `cli`.
+        for entrypoint, attended in [("sdk-cli", "0"), ("sdk-cli", None), ("bench", "0")]:
+            os.environ["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
+            os.environ.pop("CLAUDE_CODE_SESSION_ATTENDED", None)
+            if attended:
+                os.environ["CLAUDE_CODE_SESSION_ATTENDED"] = attended
+            # It may rename the session too, so it still hears to leave the name alone.
+            context = self.app.hook("claude-code", "SessionStart", {"session_id": "child", "source": "startup"})
+            self.assertIn(core.KEEP_NAME, context["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(self.record("w1")["id"], pinned)
+            self.assertIsNone(core.read(self.app.locator(("claude-code", "child"))))
+        # The worker's own /clear still moves the record.
+        os.environ["CLAUDE_CODE_ENTRYPOINT"], os.environ["CLAUDE_CODE_SESSION_ATTENDED"] = "cli", "1"
+        self.app.hook("claude-code", "SessionStart", {"session_id": "after-clear", "source": "clear"})
+        self.app.block = driver
+        self.assertEqual(self.record("w1")["id"], "after-clear")
+        self.assertIsNotNone(core.read(self.app.locator(("claude-code", "after-clear"))))
 
     def test_resume_beside_an_ended_worker_refuses_rather_than_join_the_drivers_tab(self):
         self.agent()

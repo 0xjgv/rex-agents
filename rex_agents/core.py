@@ -331,8 +331,14 @@ class Integration:
             # A native subagent shares its parent's session and pane; only its blocking prompts matter.
             if payload.get("agent_id"):
                 return
-            # Codex tool shells lose REX_*; launch and cleanup find the pane here instead.
-            atomic(self.locator((kind, native_id)), location)
+            # A `claude -p` or SDK run from a tool shell inherits the pane's REX_BLOCK but is not the pane's own
+            # conversation, so it moves neither locator nor record; it still gets the context, since it can rename the
+            # session. Claude marks such a run unattended, and rewrites an inherited `cli` entrypoint to sdk-cli.
+            child = kind == "claude-code" and (os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0"
+                                               or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk-"))
+            if not child:
+                # Codex tool shells lose REX_*; launch and cleanup find the pane here instead.
+                atomic(self.locator((kind, native_id)), location)
             with contextlib.suppress(Error, LookupError, TypeError):
                 if worker := self.worker():
                     # Codex has no flag to pin a conversation ID, and Claude's /clear starts a new one; the record
@@ -340,7 +346,7 @@ class Integration:
                     with contextlib.suppress(Error, OSError):
                         record = Path(os.environ[RECORD]) if RECORD in os.environ else self.record(*worker)
                         # A remote worker's record path names the driver's machine, so lock only one that exists.
-                        if (data := read(record)) and kind.startswith(str(data.get("kind"))):
+                        if not child and (data := read(record)) and kind.startswith(str(data.get("kind"))):
                             with record_lock(record):
                                 if (data := read(record)) and kind.startswith(str(data.get("kind"))):
                                     atomic(record, dict(data, id=native_id))
