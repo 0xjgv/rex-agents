@@ -2007,12 +2007,13 @@ class RelayTests(Base):
     def setUp(self):
         super().setUp()
         HookTests.fake_reason(self)
+        self.driver_id = "drv"  # the one conversation Reason's `who` reports as is_me
         self.app.sessions["session:a"][-1]["label"] = f"rex-agents:{ME}:helper"
         core.atomic(self.app.record(ME, "helper"), {"kind": "claude", "id": "s1", "driver": "claude-code:drv"})
         def run(argv, *, env=None, stdin=None, timeout=12):
             self.sent.append((argv[1:], env, stdin))
             if argv[1] == "who":
-                me = env["REASON_NETWORK_SESSION"] in ("drv", "agy1")
+                me = env["REASON_NETWORK_SESSION"] == self.driver_id
                 return json.dumps({"person": "juan", "sessions": [
                     {"address": "juan/other", "is_me": False}, {"address": "juan/driver", "is_me": me}]})
             return ""
@@ -2115,6 +2116,7 @@ class RelayTests(Base):
     def test_an_antigravity_driver_answers_its_worker_and_no_other_driver_can(self):
         self.app.sessions["session:a"][-1]["label"] = f"rex-agents:{owner(AGY)}:helper"
         core.atomic(self.app.record(owner(AGY), "helper"), {"kind": "claude", "id": "s1", "driver": "antigravity:agy1"})
+        self.driver_id = "agy1"
         results = []
         def driver_turn(seconds):
             request = self.relayed()[2]

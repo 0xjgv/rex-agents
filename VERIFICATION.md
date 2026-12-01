@@ -496,4 +496,4 @@ Live driver (`start-agy.sh`, `live.sh`, `live.log`): `rex new agy-driver-live --
 - `status`: lists `agy-live-w`.
 - `cleanup --name agy-live-w`: closed it; `status` then lists none.
 
-Fixture-only: `answer` and the permission relay to an agy driver (Reason `who` under agent `antigravity`), and refusal by another driver. Gotcha: agy's `editorMode: vim` eats the first keys `rex send` types; send `escape` then `enter` to submit.
+Fixture-only here: `answer` and the permission relay to an agy driver, and refusal by another driver. Reason resolving an agy session under agent `antigravity` comes from cos's agy probe P5 (`who --json` gave `is_me` `…/agy-chief-antigravity`, Reason's agy plugin loaded), not from this run; an agy without that plugin has no Reason address, so relays fall back to the human. Gotcha: agy's `editorMode: vim` eats the first keys `rex send` types; send `escape` then `enter` to submit.
