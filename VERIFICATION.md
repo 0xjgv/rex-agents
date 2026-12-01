@@ -497,3 +497,15 @@ Live driver (`start-agy.sh`, `live.sh`, `live.log`): `rex new agy-driver-live --
 - `cleanup --name agy-live-w`: closed it; `status` then lists none.
 
 Fixture-only here: `answer` and the permission relay to an agy driver, and refusal by another driver. Reason resolving an agy session under agent `antigravity` comes from cos's agy probe P5 (`who --json` gave `is_me` `…/agy-chief-antigravity`, Reason's agy plugin loaded), not from this run; an agy without that plugin has no Reason address, so relays fall back to the human. Gotcha: agy's `editorMode: vim` eats the first keys `rex send` types; send `escape` then `enter` to submit.
+
+## Codex workers take per-session config (2026-12-01)
+
+`launch --config KEY=VALUE`, repeatable, adds `-c KEY=VALUE` to a Codex worker's argv after every `-c` launch adds, and the record keeps the list for resume.
+
+Live run from this branch's `bin/rex-agents`, without reinstalling, launched as a human (identity variables and `REX_BLOCK` unset) because the lead's own pane was an owned worker. One `gpt-6-luna` worker (`--effort low`, `--new-session`) with `--env PROBE2=0 --config 'shell_environment_policy.set.PROBE="1"' --config 'shell_environment_policy.set.PROBE2="1"' --config 'approval_policy="never"'`, asked to run `printf "OUT:%s:%s\n" "$PROBE" "$PROBE2"`. Versions: Codex `0.172.0`.
+
+- The worker's Codex transcript shows its tool shell printed `OUT:1:1`: `PROBE` came only from `--config`, and the `--config` value for `PROBE2` beat the `-c` that `--env` adds.
+- The record held the three `config` entries.
+- The worker's pane was gone when checked; `rex session kill` removed its session, and no `probe` session or worker remained. Whether the pane ended on its own or with the lead's halted pane is unproven.
+
+Fixture-only: resume replaying `config`, an old record without it, the Claude refusal, and the malformed-entry refusals. Not verified: `hooks.<Event>=[...]` given with `--config` firing in a worker, and `--config` with `--host`.
