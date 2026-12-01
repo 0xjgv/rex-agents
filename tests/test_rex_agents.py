@@ -310,6 +310,30 @@ class LaunchTests(Base):
                           f'projects={{"{self.cwd.resolve()}"={{trust_level="trusted"}}}}', "--dangerously-bypass-hook-trust",
                           "-m", "gpt-6.1-sol", "-c", 'model_reasoning_effort="high"'])
 
+    def test_config_reaches_codex_only_in_order(self):
+        self.agent()
+        config = ['hooks.Stop=[{hooks=[{type="command",command="x"}]}]', 'shell_environment_policy.set.P="a=b"']
+        self.launch("w1", model="gpt-6.1-sol", task="t", effort="low", env=["P=x"], config=config)
+        self.assertEqual(self.argv(self.app.splits()[0])[-10:],
+                         ["-c", 'model_reasoning_effort="low"', "-c", 'shell_environment_policy.set.P="x"',
+                          "-c", config[0], "-c", config[1], "--", "t"])
+        self.assertEqual(core.read(self.app.record(ME, "w1"))["config"], config)
+        self.launch("w2", model="gpt-6.1-sol", config=[])
+        self.assertEqual(self.argv(self.app.splits()[1])[-2:], ["-m", "gpt-6.1-sol"])
+        with self.assertRaisesRegex(Error, "--config applies to Codex workers only"):
+            self.launch("w3", config=["a=1"])
+        for bad in ("a", "=1", " =1", "-x=1", "a=\0"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(Error, "Invalid --config"):
+                self.launch("w4", model="gpt-6.1-sol", config=[bad])
+        self.assertEqual(len(self.app.splits()), 2)
+
+    def test_cli_launch_repeats_config(self):
+        self.agent()
+        with mock.patch.object(cli, "Integration", return_value=self.app), mock.patch("sys.stdout"):
+            self.assertEqual(cli.main(["launch", "--name", "w1", "--cwd", str(self.cwd), "--model", "gpt-6.1-sol",
+                                       "--config", "a=1", "--config", 'b="2"']), 0)
+        self.assertEqual(self.argv(self.app.splits()[0])[-4:], ["-c", "a=1", "-c", 'b="2"'])
+
     def test_permission_mode_reaches_claude_only(self):
         self.agent()
         self.launch("w1", effort="low", permission_mode="bypassPermissions")
@@ -1273,6 +1297,24 @@ class ResumeTests(Base):
         self.assertEqual(self.argv(again), [*self.argv(first)[:5], "--resume", SID, *self.argv(first)[7:-1], "again"])
         self.assertIn("--append-system-prompt=Rules.", self.argv(again))
         self.assertEqual(self.record("w1"), record)
+
+    def test_resume_replays_codex_config_and_takes_an_old_record_without_it(self):
+        self.agent()
+        block = self.launch("w1", model="gpt-6.1-sol", config=["a=1", "b=2"])["block_ids"][0]
+        first = self.argv(self.app.splits()[-1])
+        path = self.app.record(ME, "w1")
+        core.atomic(path, dict(self.record("w1"), id="cx-1"))
+        self.app.drop(block)
+        block = self.app.resume("w1")["block_ids"][0]
+        again = self.argv(self.app.splits()[-1])
+        self.assertEqual(again, [first[0], "resume", *first[1:], "--", "cx-1"])
+        # A record written before --config existed has no such field.
+        old = self.record("w1")
+        del old["config"]
+        core.atomic(path, old)
+        self.app.drop(block)
+        self.app.resume("w1")
+        self.assertEqual(self.argv(self.app.splits()[-1]), [*again[:-6], "--", "cx-1"])
 
     def test_resume_refuses_while_the_worker_has_a_pane(self):
         self.agent()

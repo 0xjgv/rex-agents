@@ -53,7 +53,7 @@ REQUEST = r"[0-9a-f]{32}"  # a permission request ID, from secrets.token_hex: ne
 RECORD = "REX_AGENTS_RECORD"  # the worker's record, for its SessionStart hook
 # What `resume` needs to reopen a worker's own conversation with the flags it launched with.
 RECORDED = ("cwd", "model", "effort", "tab", "beside", "new_session", "env", "permission_mode", "disallowed_tools",
-            "group", "append_system_prompt", "settings", "host")
+            "group", "append_system_prompt", "settings", "host", "config")
 NOT_FOUND = r'(block|session) target "[^"\n]+" not found'
 TERMINAL = "com.superlogical.terminal.shell"
 # A remote pane that fails this soon stays open with its error. A trampoline failure on host air ended 1.6 s after launch.
@@ -640,7 +640,7 @@ class Integration:
 
     def launch(self, name, cwd, model, task=None, effort=None, tab=False, beside=None, new_session=False,
                env=None, permission_mode=None, disallowed_tools=None, group=None, append_system_prompt=None,
-               settings=None, host=None, resume=None):
+               settings=None, host=None, config=None, resume=None):
         """Open a worker, on the Rex server host if given; with resume, the native conversation ID its record holds,
         reopen that conversation."""
         given = locals()
@@ -680,6 +680,14 @@ class Integration:
             raise Error("Invalid system prompt: expected text without NUL")
         if settings is not None and kind != "claude":
             raise Error("--settings applies to Claude workers only")
+        if config is not None and kind != "codex":
+            raise Error("--config applies to Codex workers only")
+        for entry in config or ():
+            # Codex splits each -c at its first "=" and parses the rest as TOML; a key starting with "-" reads as a flag,
+            # and argv cannot carry a NUL.
+            key, sep, _ = entry.partition("=")
+            if not (key.strip() and sep) or key.startswith("-") or "\0" in entry:
+                raise Error(f"Invalid --config {entry!r}: expected KEY=VALUE, KEY not starting with -, without NUL")
         try:
             extra = {} if settings is None else json.loads(settings)
         except ValueError:
@@ -687,9 +695,9 @@ class Integration:
         if not isinstance(extra, dict):
             raise Error("Invalid --settings: expected a JSON object")
         # A Claude worker runs on its driver's login, settings, and hooks; the pane alone would start on the default ones.
-        config = next((value for key, _, value in env if key == "CLAUDE_CONFIG_DIR"), None)
-        if kind == "claude" and not config and (config := os.environ.get("CLAUDE_CONFIG_DIR")):
-            env.append(("CLAUDE_CONFIG_DIR", "=", config))
+        config_dir = next((value for key, _, value in env if key == "CLAUDE_CONFIG_DIR"), None)
+        if kind == "claude" and not config_dir and (config_dir := os.environ.get("CLAUDE_CONFIG_DIR")):
+            env.append(("CLAUDE_CONFIG_DIR", "=", config_dir))
         if host is None:
             directory = working_directory(cwd)
             # The pane runs the login shell's environment, which may lack the caller's PATH.
@@ -738,6 +746,9 @@ class Integration:
             # Codex tool shells inherit only core variables, so set each one for them too.
             for key, _, value in env:
                 argv += ["-c", f"shell_environment_policy.set.{key}=" + toml_string(value)]
+            # The caller's own config goes last, in the order given, after the -c entries above.
+            for entry in config or ():
+                argv += ["-c", entry]
         # The pane's environment may put the state directory elsewhere, so the hook gets the record's path.
         argv = ["/usr/bin/env", f"{RECORD}={self.record(me, name)}", *("".join(e) for e in env), *argv]
         # `codex resume` takes the conversation ID, then the task, as positionals.
@@ -786,7 +797,7 @@ class Integration:
                                  or b["block_id"] in own}
                 anchor = next((b for b in members if b["window_id"] not in other_windows), None)
             if kind == "claude" and host is None:
-                trust_claude(directory, config)
+                trust_claude(directory, config_dir)
             if not resume:
                 # Written before the pane opens, so a Codex worker's SessionStart hook finds it. Relaunching overwrites it.
                 flags = {k: given[k] for k in RECORDED}
