@@ -490,7 +490,7 @@ Which identity combinations occur (`e1-agy-inherits.sh`, `e2-children-inherit.sh
 
 The env cannot say which of two identities is calling, so any two raise `Conflicting inherited agent identities`.
 
-Live driver (`start-agy.sh`, `live.sh`, `live.log`): `rex new agy-driver-live --keep-open -- bash start-agy.sh` started `agy --dangerously-skip-permissions --model gemini-4-neon-low --settings '{"trustedWorkspaces": [...]}'` with Claude, Codex, and cos variables unset. Its tool shell carried only `ANTIGRAVITY_CONVERSATION_ID=be8a7242-…` and `REX_BLOCK`. Asked to run `live.sh`, it ran:
+Live driver (`start-agy.sh`, `live.sh`, `live.log`): `rex new agy-driver-live --keep-open -- bash start-agy.sh` started `agy --dangerously-skip-permissions --model gemini-4-neon-low --settings '{"trustedWorkspaces": [...]}'` with Claude, Codex, and cos variables unset. Of the identity and Rex variables, its tool shell carried only `ANTIGRAVITY_CONVERSATION_ID=be8a7242-…` and `REX_BLOCK`. Every scratch session was killed afterwards (`close.txt`). Asked to run `live.sh`, it ran:
 
 - `launch --name agy-live-w --model claude-haiku-5-5 --effort low`: exit 0, label `rex-agents:0632e415aee97f6d:agy-live-w`, which is `sha256("antigravity:be8a7242-…")[:16]`; the record's `driver` is `antigravity:be8a7242-…`.
 - `status`: lists `agy-live-w`.
