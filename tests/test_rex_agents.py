@@ -21,6 +21,8 @@ from rex_agents.core import CLI, CommandError, Error, Integration, owner
 DRIVER = ("claude-code", "drv")
 SID = "6f1c2c47-3b8e-4d2a-9a51-0d6b5e1f7a20"  # the conversation ID a Claude launch pins
 ME = owner(DRIVER)
+AGY = ("antigravity", "agy1")  # an Antigravity (agy) driver conversation
+IDENTITY = {"claude-code": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "antigravity": "ANTIGRAVITY_CONVERSATION_ID"}
 
 
 def shape(node):
@@ -247,7 +249,7 @@ class Base(unittest.TestCase):
         self.app.layouts["session:a"] = {"block_id": self.driver}
 
     def agent(self, kind="claude-code", native_id="drv"):
-        os.environ["CODEX_THREAD_ID" if kind == "codex" else "CLAUDE_CODE_SESSION_ID"] = native_id
+        os.environ[IDENTITY[kind]] = native_id
 
     def launch(self, name, model="claude-opus-5-5", **kw):
         return self.app.launch(name, str(self.cwd), model, **kw)
@@ -1017,6 +1019,26 @@ class LaunchTests(Base):
             self.launch("w1")
         self.assertEqual(self.app.calls, [])
 
+    def test_an_antigravity_shell_is_its_own_driver(self):
+        os.environ.update(ANTIGRAVITY_CONVERSATION_ID="agy1", ANTIGRAVITY_AGENT="1")
+        self.assertEqual(core.native_identity(), AGY)
+
+    def test_antigravity_with_another_harness_identity_conflicts(self):
+        # A Claude or Codex run from an agy tool shell keeps ANTIGRAVITY_CONVERSATION_ID; the env cannot say which
+        # conversation is calling.
+        for other in (dict(CLAUDE_CODE_SESSION_ID="c1"), dict(CLAUDECODE="1"), dict(CODEX_THREAD_ID="cx"),
+                      dict(CLAUDE_CODE_SESSION_ID="c1", CLAUDECODE="1")):
+            with self.subTest(other=other), mock.patch.dict(os.environ, dict(ANTIGRAVITY_CONVERSATION_ID="agy1", **other)):
+                with self.assertRaisesRegex(Error, "Conflicting"):
+                    core.native_identity()
+        self.assertEqual(self.app.calls, [])
+
+    def test_a_worker_launched_by_an_antigravity_driver_records_it(self):
+        self.agent("antigravity", "agy1")
+        self.launch("w1")
+        self.assertEqual(self.app.sessions["session:a"][-1]["label"], f"rex-agents:{owner(AGY)}:w1")
+        self.assertEqual(core.read(self.app.record(owner(AGY), "w1"))["driver"], "antigravity:agy1")
+
 
 class CleanupTests(Base):
     def test_closes_only_own_panes_across_sessions(self):
@@ -1031,6 +1053,20 @@ class CleanupTests(Base):
         self.assertEqual(sorted(left), sorted([self.driver, *kept]))
         self.assertEqual(self.app.cleanup(), dict(closed=[], gone=[], uncertain=[]))
         self.assertFalse([c for c in self.app.calls if c[:2] == ("session", "kill")])
+
+    def test_an_antigravity_driver_closes_only_its_own_named_worker(self):
+        self.agent("antigravity", "agy1")
+        self.launch("w1")
+        theirs = self.app.add("session:b", f"rex-agents:{ME}:w2")  # a Claude driver's worker
+        os.environ.clear()
+        self.agent()
+        self.assertEqual(self.app.cleanup(name="w1"), dict(closed=[], gone=[dict(name="w1")], uncertain=[]))
+        os.environ.clear()
+        self.agent("antigravity", "agy1")
+        self.assertEqual(self.app.cleanup(name="w2"), dict(closed=[], gone=[dict(name="w2")], uncertain=[]))
+        self.assertEqual([i["name"] for i in self.app.cleanup(name="w1")["closed"]], ["w1"])
+        left = [b["block_id"] for blocks in self.app.sessions.values() for b in blocks]
+        self.assertEqual(sorted(left), sorted([self.driver, theirs]))
 
     def test_closes_one_named_worker(self):
         self.agent()
@@ -1971,12 +2007,13 @@ class RelayTests(Base):
     def setUp(self):
         super().setUp()
         HookTests.fake_reason(self)
+        self.driver_id = "drv"  # the one conversation Reason's `who` reports as is_me
         self.app.sessions["session:a"][-1]["label"] = f"rex-agents:{ME}:helper"
         core.atomic(self.app.record(ME, "helper"), {"kind": "claude", "id": "s1", "driver": "claude-code:drv"})
         def run(argv, *, env=None, stdin=None, timeout=12):
             self.sent.append((argv[1:], env, stdin))
             if argv[1] == "who":
-                me = env["REASON_NETWORK_SESSION"] == "drv"
+                me = env["REASON_NETWORK_SESSION"] == self.driver_id
                 return json.dumps({"person": "juan", "sessions": [
                     {"address": "juan/other", "is_me": False}, {"address": "juan/driver", "is_me": me}]})
             return ""
@@ -1988,11 +2025,11 @@ class RelayTests(Base):
             return self.app.hook("claude-code", "PermissionRequest", {
                 "session_id": "s1", "tool_name": "Bash", "cwd": "/work", "tool_input": {"command": command}, **payload})
 
-    def answer(self, *argv, identity="drv", pane=None):
+    def answer(self, *argv, identity="drv", kind="claude-code", pane=None):
         """Run `rex-agents answer` as the driver conversation identity, from the driver's pane unless given another."""
         saved, worker = dict(os.environ), self.app.block
         os.environ.pop("REX_AGENTS_RECORD", None)
-        self.agent(native_id=identity)
+        self.agent(kind, identity)
         self.app.block = pane or self.driver
         try:
             with mock.patch.object(cli, "Integration", return_value=self.app), \
@@ -2075,6 +2112,25 @@ class RelayTests(Base):
         self.assertEqual(results[0][0], 1)
         self.assertIn("No pending permission request", results[0][2])
         self.assertEqual(self.decision(result)["behavior"], "deny")
+
+    def test_an_antigravity_driver_answers_its_worker_and_no_other_driver_can(self):
+        self.app.sessions["session:a"][-1]["label"] = f"rex-agents:{owner(AGY)}:helper"
+        core.atomic(self.app.record(owner(AGY), "helper"), {"kind": "claude", "id": "s1", "driver": "antigravity:agy1"})
+        self.driver_id = "agy1"
+        results = []
+        def driver_turn(seconds):
+            request = self.relayed()[2]
+            results.append(self.answer("helper", request, "allow"))  # the Claude driver "drv" does not own it
+            results.append(self.answer("helper", request, "allow", identity="agy1", kind="antigravity"))
+        with mock.patch.object(core.time, "sleep", side_effect=driver_turn):
+            result = self.app.hook("claude-code", "PermissionRequest", {
+                "session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}})
+        self.assertEqual(results[0][0], 1)
+        self.assertIn("No pending permission request", results[0][2])
+        self.assertEqual(results[1][0], 0)
+        self.assertEqual(self.decision(result), {"behavior": "allow"})
+        who = next(env for args, env, body in self.sent if args[0] == "who")
+        self.assertEqual((who["REASON_NETWORK_AGENT"], who["REASON_NETWORK_SESSION"]), AGY)
 
     def test_a_worker_carrying_its_drivers_id_cannot_answer(self):
         results = []

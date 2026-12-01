@@ -477,3 +477,23 @@ Fix: in a Claude hook, either `CLAUDE_CODE_SESSION_ATTENDED=0` or an `sdk-*` ent
 - This branch: both children leave the record at `PINNED` and write no locator; `/clear` sets the record to `3704304f-…` and writes its locator.
 
 Not verified: the fixed code ran by replay, not through the installed hook. Codex `codex exec` children in a Codex worker's pane were not tested and may move its record the same way.
+
+## An Antigravity (agy) conversation drives workers (2026-12-01)
+
+Antigravity CLI 1.5.21, Rex 0.1.0-preview.25, this branch's `bin/rex-agents` with no install. Raw evidence in `.verification/agy-driver/`.
+
+Which identity combinations occur (`e1-agy-inherits.sh`, `e2-children-inherit.sh`):
+
+- An `agy -p` started with planted `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, and `CODEX_THREAD_ID` passes all three to its tool shell, beside its own `ANTIGRAVITY_CONVERSATION_ID`. So an agy started from a Claude or Codex tool shell carries two identities.
+- A `claude -p` started with `ANTIGRAVITY_CONVERSATION_ID` keeps it in its Bash shell, beside its own `CLAUDE_CODE_SESSION_ID` and `CLAUDECODE`.
+- A `codex exec` started the same way drops it: its shell carries only `CODEX_THREAD_ID`.
+
+The env cannot say which of two identities is calling, so any two raise `Conflicting inherited agent identities`.
+
+Live driver (`start-agy.sh`, `live.sh`, `live.log`): `rex new agy-driver-live --keep-open -- bash start-agy.sh` started `agy --dangerously-skip-permissions --model gemini-4-neon-low --settings '{"trustedWorkspaces": [...]}'` with Claude, Codex, and cos variables unset. Of the identity and Rex variables, its tool shell carried only `ANTIGRAVITY_CONVERSATION_ID=be8a7242-…` and `REX_BLOCK`. Every scratch session was killed afterwards (`close.txt`). Asked to run `live.sh`, it ran:
+
+- `launch --name agy-live-w --model claude-haiku-5-5 --effort low`: exit 0, label `rex-agents:0632e415aee97f6d:agy-live-w`, which is `sha256("antigravity:be8a7242-…")[:16]`; the record's `driver` is `antigravity:be8a7242-…`.
+- `status`: lists `agy-live-w`.
+- `cleanup --name agy-live-w`: closed it; `status` then lists none.
+
+Fixture-only here: `answer` and the permission relay to an agy driver, and refusal by another driver. Reason resolving an agy session under agent `antigravity` comes from cos's agy probe P5 (`who --json` gave `is_me` `…/agy-chief-antigravity`, Reason's agy plugin loaded), not from this run; an agy without that plugin has no Reason address, so relays fall back to the human. Gotcha: agy's `editorMode: vim` eats the first keys `rex send` types; send `escape` then `enter` to submit.

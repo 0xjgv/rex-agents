@@ -207,8 +207,15 @@ def native_identity():
     """The calling agent conversation as (kind, id), or None for a human shell."""
     codex = os.environ.get("CODEX_THREAD_ID")
     claude = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if codex and (claude or os.environ.get("CLAUDECODE")):
-        raise Error("Conflicting inherited agent identities; use a clean worker or resume the intended conversation")
+    # Antigravity (agy) tool shells keep an inherited Claude or Codex identity, and a Claude run from an agy shell keeps
+    # agy's, so two identities never say which conversation is calling.
+    agy = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    if sum(map(bool, (codex, claude or os.environ.get("CLAUDECODE"), agy))) > 1:
+        raise Error("Conflicting inherited agent identities (CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID or CLAUDECODE, "
+                    "ANTIGRAVITY_CONVERSATION_ID); unset the ones that are not this conversation's, use a clean worker, "
+                    "or resume the intended conversation")
+    if agy:
+        return "antigravity", agy
     if codex:
         return "codex", codex
     if claude:

@@ -1,6 +1,6 @@
 # Rex agents
 
-Launch interactive Claude Code and Codex workers into Rex split panes, and close the ones a driver owns. Reason handles discovery and messaging. Python standard library only.
+Launch interactive Claude Code and Codex workers into Rex split panes, and close the ones a driver owns. A driver is a Claude Code, Codex, or Antigravity (`agy`) conversation, or a human shell. Reason handles discovery and messaging. Python standard library only.
 
 **Start with [ONBOARDING.md](ONBOARDING.md)** for the workflow, worker protocol, installation, and troubleshooting.
 
