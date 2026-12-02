@@ -1658,6 +1658,105 @@ class ResumeTests(Base):
                     cli.main(["resume", "--name", "w1", *both])
 
 
+class LimitsTests(Base):
+    """The human's limits file caps each model's effort; launch and resume refuse a worker over it before any Rex call."""
+    HUMAN = {"version": 1, "max_effort": {"claude-fable-*": "high", "*": "xhigh"}}
+
+    def setUp(self):
+        super().setUp()
+        self.agent()
+        os.environ["XDG_CONFIG_HOME"] = str(self.tmp/"config")
+        self.limits = self.tmp/"config/cos/limits.json"
+
+    def write(self, value, path=None):
+        path = path or self.limits
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value if isinstance(value, str) else json.dumps(value))
+
+    def refused(self, pattern, **kw):
+        calls = len(self.app.calls)
+        with self.assertRaisesRegex(Error, pattern):
+            self.launch("w9", **kw)
+        self.assertEqual(len(self.app.calls), calls)
+
+    def test_max_and_ultra_are_refused_for_both_harnesses(self):
+        self.write(self.HUMAN)
+        for model, effort in (("claude-opus-5-5", "max"), ("gpt-6.2-sol", "max"), ("gpt-6.2-sol", "ultra")):
+            with self.subTest(model=model, effort=effort):
+                self.refused(rf"{model} at effort {effort} breaks .*limits\.json: \* allows at most xhigh.*"
+                             r"no per-worker override", model=model, effort=effort)
+
+    def test_fable_is_capped_at_high(self):
+        self.write(self.HUMAN)
+        self.refused(r"claude-fable-5-2 at effort xhigh .*claude-fable-\* allows at most high",
+                     model="claude-fable-5-2", effort="xhigh")
+        self.launch("w1", model="claude-fable-5-2", effort="high")
+        self.assertEqual(len(self.app.splits()), 1)
+
+    def test_other_models_run_up_to_xhigh(self):
+        self.write(self.HUMAN)
+        for i, (model, effort) in enumerate((("claude-opus-5-5", "xhigh"), ("gpt-6.2-sol", "xhigh"),
+                                             ("claude-sonnet-5-5", "low"), ("gpt-6-luna", "none"))):
+            self.launch(f"w{i}", model=model, effort=effort)
+        self.assertEqual(len(self.app.splits()), 4)
+
+    def test_no_file_allows_any_effort(self):
+        self.launch("w1", effort="max")
+        self.launch("w2", model="gpt-6.2-sol", effort="ultra")
+        self.assertEqual(len(self.app.splits()), 2)
+
+    def test_rex_agents_limits_names_the_file(self):
+        other = self.tmp/"elsewhere.json"
+        self.write({"version": 1, "max_effort": {"*": "medium"}}, other)
+        os.environ["REX_AGENTS_LIMITS"] = str(other)
+        self.refused(r"at effort high breaks .*elsewhere\.json", effort="high")
+        os.environ["REX_AGENTS_LIMITS"] = "~/../elsewhere.json"
+        os.environ["HOME"] = str(self.home)
+        self.refused(r"at effort high breaks .*elsewhere\.json", effort="high")
+        os.environ["REX_AGENTS_LIMITS"] = str(other)
+        self.write({"version": 1, "max_effort": {"*": "low"}})  # the default path no longer counts
+        self.launch("w1", effort="medium")
+
+    def test_malformed_file_refuses_every_launch(self):
+        for bad in ("{", "[]", "null", {"max_effort": {"*": "high"}}, {"version": 2, "max_effort": {}},
+                    {"version": 1}, {"version": 1, "max_effort": []}, {"version": 1, "max_effort": {"*": "huge"}},
+                    {"version": 1, "max_effort": {"*": 3}}):
+            with self.subTest(bad=bad):
+                self.write(bad)
+                self.refused(r"Invalid limits file .*limits\.json", effort="low")
+
+    def test_unknown_effort_is_refused_when_limits_apply(self):
+        self.write(self.HUMAN)
+        self.refused(r"Unknown effort turbo", effort="turbo")
+
+    def test_omitted_effort_checks_what_the_flags_set_else_inherits(self):
+        self.write(self.HUMAN)
+        self.launch("w1")
+        self.launch("w2", model="gpt-6.2-sol")
+        self.refused(r"gpt-6.2-sol at effort ultra", model="gpt-6.2-sol", config=["model_reasoning_effort = 'ultra'"])
+        self.refused(r"claude-fable-5-2 at effort xhigh", model="gpt-6.2-sol", effort="low",
+                     config=['model="claude-fable-5-2"', 'model_reasoning_effort="xhigh"'])
+        self.refused(r"claude-opus-5-5 at effort max", settings='{"effortLevel": "max"}')
+        self.refused(r"Unknown effort 0", settings='{"effortLevel": 0}')
+        # A profile's effort counts too, in dotted or inline-table form.
+        self.refused(r"gpt-6.2-sol at effort ultra", model="gpt-6.2-sol",
+                     config=['profiles.x.model_reasoning_effort="ultra"', 'profile="x"'])
+        self.refused(r"claude-fable-5-2 at effort xhigh", model="gpt-6.2-sol", effort="xhigh",
+                     config=['profiles={x={model="claude-fable-5-2"}}'])
+        self.refused(r"at effort max", model="gpt-6.2-sol", config=["model_reasoning_effort=max"])  # bare, not TOML
+        self.assertEqual(len(self.app.splits()), 2)
+
+    def test_resume_of_a_worker_over_the_limits_is_refused(self):
+        block = self.launch("w1", model="claude-fable-5-2", effort="xhigh")["block_ids"][0]
+        self.app.drop(block)
+        self.write(self.HUMAN)
+        self.app.calls.clear()
+        with self.assertRaisesRegex(Error, "claude-fable-5-2 at effort xhigh"):
+            self.app.resume("w1")
+        self.assertEqual([c for c in self.app.calls if c[:2] == ("api", "call")], [])
+        self.assertEqual(len(self.app.splits()), 1)
+
+
 class ExecTests(Base):
     """`_exec` runs in a remote worker's pane, on the worker's host."""
 
