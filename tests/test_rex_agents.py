@@ -1718,7 +1718,7 @@ class LimitsTests(Base):
         self.launch("w1", effort="medium")
 
     def test_malformed_file_refuses_every_launch(self):
-        for bad in ("{", "[]", {"max_effort": {"*": "high"}}, {"version": 2, "max_effort": {}},
+        for bad in ("{", "[]", "null", {"max_effort": {"*": "high"}}, {"version": 2, "max_effort": {}},
                     {"version": 1}, {"version": 1, "max_effort": []}, {"version": 1, "max_effort": {"*": "huge"}},
                     {"version": 1, "max_effort": {"*": 3}}):
             with self.subTest(bad=bad):

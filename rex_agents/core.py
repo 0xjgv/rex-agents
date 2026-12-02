@@ -121,10 +121,10 @@ def check_limits(models, efforts):
     path = Path(os.environ.get("REX_AGENTS_LIMITS") or
                 Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")/"cos/limits.json").expanduser()
     try:
-        limits = read(path)
+        limits = read(path, missing := object())  # a file holding JSON null is malformed, not absent
     except Error as exc:
         raise Error(f"Invalid limits file {path}: {exc}") from None
-    if limits is None:
+    if limits is missing:
         return
     caps = limits.get("max_effort") if isinstance(limits, dict) and limits.get("version") == 1 \
         and limits["version"] is not True else None
