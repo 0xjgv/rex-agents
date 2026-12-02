@@ -1335,6 +1335,20 @@ class ResumeTests(Base):
         self.app.resume("w1", tab=True, env=["A=3"])
         self.assertEqual((self.record("w1")["env"], self.record("w1")["tab"]), (["B=2", "A=3"], True))
 
+    def test_resume_env_with_an_empty_value_removes_the_variable(self):
+        self.agent()
+        old = self.home/"old"
+        self.app.drop(self.launch("w1", env=["A=1", f"CLAUDE_CONFIG_DIR={old}"])["block_ids"][0])
+        block = self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=", "NOPE="])["block_ids"][0]
+        self.assertEqual(self.argv(self.app.splits()[-1])[:3], ["/usr/bin/env", "A=1", "/bin/agent"])
+        self.assertEqual(self.record("w1")["env"], ["A=1"])
+        # A later plain resume launches without it.
+        self.app.drop(block)
+        self.app.resume("w1")
+        self.assertEqual(self.argv(self.app.splits()[-1])[:3], ["/usr/bin/env", "A=1", "/bin/agent"])
+        with self.assertRaisesRegex(Error, "Invalid --env"):
+            self.app.resume("w1", env=["1A="])
+
     def test_resume_refuses_a_bad_env_like_launch_and_keeps_the_record(self):
         self.agent()
         self.app.drop(self.launch("w1", env=["A=1"])["block_ids"][0])
