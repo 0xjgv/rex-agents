@@ -896,11 +896,12 @@ class Integration:
             if env:
                 # Launch validates the merged list; a bad entry fails there, before any Rex call or record change.
                 # KEY= removes KEY: the default Claude account is CLAUDE_CONFIG_DIR unset, not set to ~/.claude.
-                keys = {key for key, sep, _ in (e.partition("=") for e in env) if sep}
-                if bad := next((e for e in env if e.endswith("=") and not re.fullmatch(ENV_KEY, e[:-1])), None):
-                    raise Error(f"Invalid --env {bad}: expected KEY=VALUE without NUL or newline")
+                parts = [e.partition("=") for e in env]
+                if bad := next((k for k, sep, v in parts if sep and not v and not re.fullmatch(ENV_KEY, k)), None):
+                    raise Error(f"Invalid --env {bad}=: expected KEY=VALUE without NUL or newline")
+                keys = {k for k, sep, _ in parts if sep}
                 saved["env"] = flags["env"] = [e for e in flags["env"] or () if e.partition("=")[0] not in keys] + \
-                    [e for e in env if not e.endswith("=")]
+                    ["".join(p) for p in parts if not (p[1] and not p[2])]
             try:
                 # A recorded label is only the fallback for a recorded anchor, so a live anchor takes the worker.
                 result = self.launch(name, task=task, resume=data["id"],

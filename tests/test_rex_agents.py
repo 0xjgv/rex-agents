@@ -1344,10 +1344,14 @@ class ResumeTests(Base):
         self.assertEqual(self.record("w1")["env"], ["A=1"])
         # A later plain resume launches without it.
         self.app.drop(block)
-        self.app.resume("w1")
+        block = self.app.resume("w1")["block_ids"][0]
         self.assertEqual(self.argv(self.app.splits()[-1])[:3], ["/usr/bin/env", "A=1", "/bin/agent"])
+        self.app.drop(block)
         with self.assertRaisesRegex(Error, "Invalid --env"):
             self.app.resume("w1", env=["1A="])
+        # Only an empty value removes; a value ending in "=" is a value.
+        self.app.drop(self.app.resume("w1", env=["TOK=abc="])["block_ids"][0])
+        self.assertEqual(self.record("w1")["env"], ["A=1", "TOK=abc="])
 
     def test_resume_refuses_a_bad_env_like_launch_and_keeps_the_record(self):
         self.agent()

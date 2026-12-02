@@ -56,7 +56,7 @@ def parser():
     tasks(resume)
     placements(resume)
     resume.add_argument("--env", action="append", metavar="KEY=VALUE",
-                        help="Replace a recorded worker variable, here and in the record; repeatable")
+                        help="Replace a recorded worker variable, here and in the record; KEY= removes it; repeatable")
     cleanup = commands.add_parser("cleanup", help="Close workers owned by this native driver, including unfinished work")
     cleanup.add_argument("--name", help="Close only this owned worker")
     status = commands.add_parser("status", help="List this driver's live workers")
