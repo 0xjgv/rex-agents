@@ -135,8 +135,10 @@ def check_limits(models, efforts):
         if effort not in EFFORTS:
             raise Error(f"Unknown effort {effort}: {path} ranks only {', '.join(EFFORTS)}")
         for model in models:
-            for pattern, cap in caps.items():
-                if fnmatch.fnmatchcase(model, pattern) and EFFORTS.index(effort) > EFFORTS.index(cap):
+            # `*` is the fallback: it applies only to a model no other pattern matches.
+            matching = [p for p in caps if p != "*" and fnmatch.fnmatchcase(model, p)] or [p for p in caps if p == "*"]
+            for pattern in matching:
+                if EFFORTS.index(effort) > EFFORTS.index(cap := caps[pattern]):
                     raise Error(f"{model} at effort {effort} breaks {path}: {pattern} allows at most {cap}. "
                                 "rex-agents has no per-worker override; only the human can raise the limit, by "
                                 "editing that file")

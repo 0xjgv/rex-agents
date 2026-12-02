@@ -1714,7 +1714,7 @@ class ResumeTests(Base):
 
 class LimitsTests(Base):
     """The human's limits file caps each model's effort; launch and resume refuse a worker over it before any Rex call."""
-    HUMAN = {"version": 1, "max_effort": {"claude-fable-*": "high", "*": "xhigh"}}
+    HUMAN = {"version": 1, "max_effort": {"claude-fable-*": "high", "gpt-6.2-astra*": "max", "*": "xhigh"}}
 
     def setUp(self):
         super().setUp()
@@ -1746,6 +1746,28 @@ class LimitsTests(Base):
                      model="claude-fable-5-2", effort="xhigh")
         self.launch("w1", model="claude-fable-5-2", effort="high")
         self.assertEqual(len(self.app.splits()), 1)
+
+    def test_star_is_the_fallback_for_models_no_other_pattern_matches(self):
+        self.write(self.HUMAN)
+        self.launch("w1", model="gpt-6.2-astra", effort="max")
+        self.assertEqual(len(self.app.splits()), 1)
+        self.refused(r"gpt-6.2-astra at effort ultra .*gpt-6\.2-astra\* allows at most max",
+                     model="gpt-6.2-astra", effort="ultra")
+        self.refused(r"claude-opus-5-5 at effort max .*: \* allows at most xhigh", model="claude-opus-5-5", effort="max")
+
+    def test_strictest_specific_pattern_wins(self):
+        self.write({"version": 1, "max_effort": {"gpt-6.2-*": "max", "gpt-6.2-astra*": "high", "*": "low"}})
+        self.refused(r"gpt-6.2-astra at effort xhigh .*gpt-6\.2-astra\* allows at most high",
+                     model="gpt-6.2-astra", effort="xhigh")
+        self.launch("w1", model="gpt-6.2-astra", effort="high")
+        self.launch("w2", model="gpt-6.2-sol", effort="max")
+        self.assertEqual(len(self.app.splits()), 2)
+
+    def test_only_star_caps_every_model(self):
+        self.write({"version": 1, "max_effort": {"*": "medium"}})
+        for model in ("claude-opus-5-5", "claude-fable-5-2", "gpt-6.2-astra", "gpt-6.2-sol"):
+            with self.subTest(model=model):
+                self.refused(rf"{model} at effort high .*: \* allows at most medium", model=model, effort="high")
 
     def test_other_models_run_up_to_xhigh(self):
         self.write(self.HUMAN)
