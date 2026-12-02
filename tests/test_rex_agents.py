@@ -1329,6 +1329,12 @@ class ResumeTests(Base):
         self.app.resume("w1")
         self.assertEqual(self.argv(self.app.splits()[-1])[:4], prefix)
 
+    def test_resume_env_with_a_placement_saves_both(self):
+        self.agent()
+        self.app.drop(self.launch("w1", env=["A=1", "B=2"])["block_ids"][0])
+        self.app.resume("w1", tab=True, env=["A=3"])
+        self.assertEqual((self.record("w1")["env"], self.record("w1")["tab"]), (["B=2", "A=3"], True))
+
     def test_resume_refuses_a_bad_env_like_launch_and_keeps_the_record(self):
         self.agent()
         self.app.drop(self.launch("w1", env=["A=1"])["block_ids"][0])
