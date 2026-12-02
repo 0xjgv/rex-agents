@@ -1696,7 +1696,7 @@ class LimitsTests(Base):
     def test_other_models_run_up_to_xhigh(self):
         self.write(self.HUMAN)
         for i, (model, effort) in enumerate((("claude-opus-5-5", "xhigh"), ("gpt-6.2-sol", "xhigh"),
-                                             ("claude-sonnet-5-5", "low"), ("gpt-6-luna", "minimal"))):
+                                             ("claude-sonnet-5-5", "low"), ("gpt-6-luna", "none"))):
             self.launch(f"w{i}", model=model, effort=effort)
         self.assertEqual(len(self.app.splits()), 4)
 
@@ -1710,6 +1710,10 @@ class LimitsTests(Base):
         self.write({"version": 1, "max_effort": {"*": "medium"}}, other)
         os.environ["REX_AGENTS_LIMITS"] = str(other)
         self.refused(r"at effort high breaks .*elsewhere\.json", effort="high")
+        os.environ["REX_AGENTS_LIMITS"] = "~/../elsewhere.json"
+        os.environ["HOME"] = str(self.home)
+        self.refused(r"at effort high breaks .*elsewhere\.json", effort="high")
+        os.environ["REX_AGENTS_LIMITS"] = str(other)
         self.write({"version": 1, "max_effort": {"*": "low"}})  # the default path no longer counts
         self.launch("w1", effort="medium")
 
@@ -1733,6 +1737,13 @@ class LimitsTests(Base):
         self.refused(r"claude-fable-5-2 at effort xhigh", model="gpt-6.2-sol", effort="low",
                      config=['model="claude-fable-5-2"', 'model_reasoning_effort="xhigh"'])
         self.refused(r"claude-opus-5-5 at effort max", settings='{"effortLevel": "max"}')
+        self.refused(r"Unknown effort 0", settings='{"effortLevel": 0}')
+        # A profile's effort counts too, in dotted or inline-table form.
+        self.refused(r"gpt-6.2-sol at effort ultra", model="gpt-6.2-sol",
+                     config=['profiles.x.model_reasoning_effort="ultra"', 'profile="x"'])
+        self.refused(r"claude-fable-5-2 at effort xhigh", model="gpt-6.2-sol", effort="xhigh",
+                     config=['profiles={x={model="claude-fable-5-2"}}'])
+        self.refused(r"at effort max", model="gpt-6.2-sol", config=["model_reasoning_effort=max"])  # bare, not TOML
         self.assertEqual(len(self.app.splits()), 2)
 
     def test_resume_of_a_worker_over_the_limits_is_refused(self):

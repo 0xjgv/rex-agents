@@ -63,7 +63,7 @@ QUICK_EXIT_MS = 15000
 
 
 # Efforts from least to most; a limits file caps each model at one of them.
-EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 class Error(Exception):
@@ -119,7 +119,7 @@ def atomic(path, value):
 def check_limits(models, efforts):
     """Refuse any of models at any of efforts that the human's limits file caps lower. No file, no limits."""
     path = Path(os.environ.get("REX_AGENTS_LIMITS") or
-                Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")/"cos/limits.json")
+                Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")/"cos/limits.json").expanduser()
     try:
         limits = read(path)
     except Error as exc:
@@ -140,6 +140,23 @@ def check_limits(models, efforts):
                     raise Error(f"{model} at effort {effort} breaks {path}: {pattern} allows at most {cap}. "
                                 "rex-agents has no per-worker override; only the human can raise the limit, by "
                                 "editing that file")
+
+
+def config_pairs(entry):
+    """Each model and model_reasoning_effort a Codex `-c KEY=VALUE` sets, at any depth, so a profile's count too."""
+    try:
+        tree = tomllib.loads(entry)
+    except tomllib.TOMLDecodeError:  # Codex takes a VALUE that is not TOML as a string
+        key, _, value = entry.partition("=")
+        tree = {key.strip().rpartition(".")[2]: value.strip()}
+    nodes, pairs = [tree], []
+    while nodes:
+        for key, value in nodes.pop().items():
+            if isinstance(value, dict):
+                nodes.append(value)
+            elif key in ("model", "model_reasoning_effort"):
+                pairs.append((key, value))
+    return pairs
 
 
 def read(path, default=None):
@@ -728,14 +745,9 @@ class Integration:
             raise Error("Invalid --settings: expected a JSON object")
         # Check every model and effort the worker could run on, wherever the flags set it; an effort none sets is the
         # native default, the human's own setting.
-        models, efforts = {model}, {effort, extra.get("effortLevel") and str(extra["effortLevel"])}
-        for key, _, value in (entry.partition("=") for entry in config or ()):
-            if (key := key.strip()) in ("model", "model_reasoning_effort"):
-                try:
-                    value = tomllib.loads("v = " + value)["v"]
-                except tomllib.TOMLDecodeError:
-                    pass
-                (models if key == "model" else efforts).add(str(value))
+        models, efforts = {model}, {effort, *([str(extra["effortLevel"])] if "effortLevel" in extra else ())}
+        for key, value in (pair for entry in config or () for pair in config_pairs(entry)):
+            (models if key == "model" else efforts).add(str(value))
         check_limits(models, efforts - {None})
         # A Claude worker runs on its driver's login, settings, and hooks; the pane alone would start on the default ones.
         config_dir = next((value for key, _, value in env if key == "CLAUDE_CONFIG_DIR"), None)
