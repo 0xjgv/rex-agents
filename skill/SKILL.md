@@ -36,7 +36,7 @@ A plus marks a default pair. An arrow lists preferences for a single worker. For
 | `research` | Give both the same read-only question in parallel. Each returns independent evidence, then the driver reconciles their findings. | terra + sonnet | `high` |
 | `commit` | Commits, PR text, and other small mechanical tasks | terra → sonnet | `medium` |
 
-Map each short name through the model table and tell the user your picks and efforts, such as "Terra alone at high effort because this question can be settled by tracing one code path." Always pass `--effort`: `low`, `medium`, `high`, `xhigh`, or `max`; Codex also takes `ultra`. Launch each selected model in its own Rex pane, including workers on your own harness.
+Map each short name through the model table and tell the user your picks and efforts, such as "Terra alone at high effort because this question can be settled by tracing one code path." Always pass `--effort`: `low`, `medium`, `high`, `xhigh`, or `max`; Codex also takes `ultra`. The human's limits file (`~/.config/cos/limits.json`) may cap efforts per model; launch refuses a worker over it and names the rule. Pick within the limit; you cannot override it, so ask the human if the task needs more. Launch each selected model in its own Rex pane, including workers on your own harness.
 
 ## Launch
 

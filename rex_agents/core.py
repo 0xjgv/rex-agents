@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +60,10 @@ NOT_FOUND = r'(block|session) target "[^"\n]+" not found'
 TERMINAL = "com.superlogical.terminal.shell"
 # A remote pane that fails this soon stays open with its error. A trampoline failure on host air ended 1.6 s after launch.
 QUICK_EXIT_MS = 15000
+
+
+# Efforts from least to most; a limits file caps each model at one of them.
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 class Error(Exception):
@@ -108,6 +114,32 @@ def atomic(path, value):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def check_limits(models, efforts):
+    """Refuse any of models at any of efforts that the human's limits file caps lower. No file, no limits."""
+    path = Path(os.environ.get("REX_AGENTS_LIMITS") or
+                Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")/"cos/limits.json")
+    try:
+        limits = read(path)
+    except Error as exc:
+        raise Error(f"Invalid limits file {path}: {exc}") from None
+    if limits is None:
+        return
+    caps = limits.get("max_effort") if isinstance(limits, dict) and limits.get("version") == 1 \
+        and limits["version"] is not True else None
+    if not (isinstance(caps, dict) and all(cap in EFFORTS for cap in caps.values())):
+        raise Error(f"Invalid limits file {path}: expected {{\"version\": 1, \"max_effort\": {{\"MODEL PATTERN\": "
+                    f"EFFORT}}}} with efforts from {', '.join(EFFORTS)}")
+    for effort in efforts:
+        if effort not in EFFORTS:
+            raise Error(f"Unknown effort {effort}: {path} ranks only {', '.join(EFFORTS)}")
+        for model in models:
+            for pattern, cap in caps.items():
+                if fnmatch.fnmatchcase(model, pattern) and EFFORTS.index(effort) > EFFORTS.index(cap):
+                    raise Error(f"{model} at effort {effort} breaks {path}: {pattern} allows at most {cap}. "
+                                "rex-agents has no per-worker override; only the human can raise the limit, by "
+                                "editing that file")
 
 
 def read(path, default=None):
@@ -694,6 +726,17 @@ class Integration:
             extra = None
         if not isinstance(extra, dict):
             raise Error("Invalid --settings: expected a JSON object")
+        # Check every model and effort the worker could run on, wherever the flags set it; an effort none sets is the
+        # native default, the human's own setting.
+        models, efforts = {model}, {effort, extra.get("effortLevel") and str(extra["effortLevel"])}
+        for key, _, value in (entry.partition("=") for entry in config or ()):
+            if (key := key.strip()) in ("model", "model_reasoning_effort"):
+                try:
+                    value = tomllib.loads("v = " + value)["v"]
+                except tomllib.TOMLDecodeError:
+                    pass
+                (models if key == "model" else efforts).add(str(value))
+        check_limits(models, efforts - {None})
         # A Claude worker runs on its driver's login, settings, and hooks; the pane alone would start on the default ones.
         config_dir = next((value for key, _, value in env if key == "CLAUDE_CONFIG_DIR"), None)
         if kind == "claude" and not config_dir and (config_dir := os.environ.get("CLAUDE_CONFIG_DIR")):
