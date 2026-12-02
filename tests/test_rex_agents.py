@@ -1316,6 +1316,60 @@ class ResumeTests(Base):
         self.app.resume("w1")
         self.assertEqual(self.argv(self.app.splits()[-1]), [*again[:-6], "--", "cx-1"])
 
+    def test_resume_env_replaces_a_recorded_value_and_records_it(self):
+        self.agent()
+        old, new = self.home/"old", self.home/"new"
+        self.app.drop(self.launch("w1", env=["A=1", f"CLAUDE_CONFIG_DIR={old}", "B=2"])["block_ids"][0])
+        block = self.app.resume("w1", env=[f"CLAUDE_CONFIG_DIR={new}"])["block_ids"][0]
+        prefix = ["/usr/bin/env", "A=1", "B=2", f"CLAUDE_CONFIG_DIR={new}"]
+        self.assertEqual(self.argv(self.app.splits()[-1])[:4], prefix)
+        self.assertEqual(self.record("w1")["env"], prefix[1:])
+        # A later plain resume keeps the new value.
+        self.app.drop(block)
+        self.app.resume("w1")
+        self.assertEqual(self.argv(self.app.splits()[-1])[:4], prefix)
+
+    def test_resume_env_with_a_placement_saves_both(self):
+        self.agent()
+        self.app.drop(self.launch("w1", env=["A=1", "B=2"])["block_ids"][0])
+        self.app.resume("w1", tab=True, env=["A=3"])
+        self.assertEqual((self.record("w1")["env"], self.record("w1")["tab"]), (["B=2", "A=3"], True))
+
+    def test_resume_env_with_an_empty_value_removes_the_variable(self):
+        self.agent()
+        old = self.home/"old"
+        self.app.drop(self.launch("w1", env=["A=1", f"CLAUDE_CONFIG_DIR={old}"])["block_ids"][0])
+        block = self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=", "NOPE="])["block_ids"][0]
+        self.assertEqual(self.argv(self.app.splits()[-1])[:3], ["/usr/bin/env", "A=1", "/bin/agent"])
+        self.assertEqual(self.record("w1")["env"], ["A=1"])
+        # A later plain resume launches without it.
+        self.app.drop(block)
+        block = self.app.resume("w1")["block_ids"][0]
+        self.assertEqual(self.argv(self.app.splits()[-1])[:3], ["/usr/bin/env", "A=1", "/bin/agent"])
+        self.app.drop(block)
+        for bad in ("1A=", "="):
+            with self.assertRaisesRegex(Error, "Invalid --env"):
+                self.app.resume("w1", env=[bad])
+        # Only an empty value removes; a value ending in "=" is a value.
+        self.app.drop(self.app.resume("w1", env=["TOK=abc="])["block_ids"][0])
+        self.assertEqual(self.record("w1")["env"], ["A=1", "TOK=abc="])
+
+    def test_resume_refuses_a_bad_env_like_launch_and_keeps_the_record(self):
+        self.agent()
+        self.app.drop(self.launch("w1", env=["A=1"])["block_ids"][0])
+        record = self.record("w1")
+        for bad in ("A", "1A=x", "A=x\ny", "A=x\0"):
+            with self.assertRaisesRegex(Error, "Invalid --env"):
+                self.app.resume("w1", env=[bad])
+        self.assertEqual((len(self.app.splits()), self.record("w1")), (1, record))
+
+    def test_cli_resume_takes_env(self):
+        self.agent()
+        self.app.drop(self.launch("w1", env=["A=1"])["block_ids"][0])
+        with mock.patch.object(cli, "Integration", return_value=self.app), mock.patch("sys.stdout"):
+            self.assertEqual(cli.main(["resume", "--name", "w1", "--env", "A=2", "--env", "C=3"]), 0)
+        self.assertEqual(self.record("w1")["env"], ["A=2", "C=3"])
+
     def test_resume_refuses_while_the_worker_has_a_pane(self):
         self.agent()
         self.launch("w1")
