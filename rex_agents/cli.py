@@ -55,6 +55,8 @@ def parser():
     resume.add_argument("--name", required=True)
     tasks(resume)
     placements(resume)
+    resume.add_argument("--env", action="append", metavar="KEY=VALUE",
+                        help="Replace a recorded worker variable, here and in the record; repeatable")
     cleanup = commands.add_parser("cleanup", help="Close workers owned by this native driver, including unfinished work")
     cleanup.add_argument("--name", help="Close only this owned worker")
     status = commands.add_parser("status", help="List this driver's live workers")
@@ -90,7 +92,8 @@ def main(argv=None):
                                 append_system_prompt=args.append_system_prompt_file
                                 and Path(args.append_system_prompt_file).read_text())
         elif args.command == "resume":
-            result = app.resume(args.name, task(args), tab=args.tab, beside=args.beside, new_session=args.new_session)
+            result = app.resume(args.name, task(args), tab=args.tab, beside=args.beside, new_session=args.new_session,
+                                env=args.env)
         elif args.command == "cleanup":
             result = app.cleanup(name=args.name)
             print(json.dumps(result, indent=2))

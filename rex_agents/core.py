@@ -866,9 +866,9 @@ class Integration:
             return dict(result, session_id=session, name=name, label=label, registration="pending",
                         **({"host": host} if host else {}))
 
-    def resume(self, name, task=None, tab=False, beside=None, new_session=False):
+    def resume(self, name, task=None, tab=False, beside=None, new_session=False, env=None):
         """Reopen an ended worker's own conversation with the same flags, in the same place, or in the one placement
-        given, which the record then keeps."""
+        given, which the record then keeps. Each env KEY=VALUE replaces the recorded KEY, and the record keeps it."""
         if not re.fullmatch(NAME, name):
             raise Error("Worker name must be 1–64 letters, digits, underscores, or hyphens")
         # An explicit empty label still counts as given, so launch refuses it.
@@ -892,6 +892,11 @@ class Integration:
             placement = dict(tab=tab, beside=beside, new_session=new_session, group=None)
             if placed:
                 flags.update(placement)
+            saved = dict(placement) if placed else {}
+            if env:
+                # Launch validates the merged list; a bad entry fails there, before any Rex call or record change.
+                keys = {e.partition("=")[0] for e in env}
+                saved["env"] = flags["env"] = [e for e in flags["env"] or () if e.partition("=")[0] not in keys] + env
             try:
                 # A recorded label is only the fallback for a recorded anchor, so a live anchor takes the worker.
                 result = self.launch(name, task=task, resume=data["id"],
@@ -907,16 +912,17 @@ class Integration:
                     raise Error(f"Worker {name} opened beside {flags['beside']}, but there is no pane of yours named "
                                 f"{flags['beside']} on {flags['host'] or 'this server'}; resume it with {options}") from None
                 result = self.launch(name, task=task, resume=data["id"], **dict(flags, beside=None))
-            if placed:
-                # Only now, so a failed resume leaves the last real placement; reread for the hook's conversation ID.
+            if saved:
+                # Only now, so a failed resume leaves the last real flags; reread for the hook's conversation ID.
                 try:
                     with record_lock(path):
                         if (now := read(path)) is None:  # uninstall removed it, environment values included
                             raise Error("the record is gone")
-                        atomic(path, dict(now, **placement))
+                        atomic(path, dict(now, **saved))
                 except (Error, OSError) as exc:
+                    what = "placement and env" if placed and env else "placement" if placed else "env"
                     raise Error(f"{name} resumed in {result['session_id']}, block {result['block_ids'][0]}, but its "
-                                f"new placement was not saved to {path}: {exc}") from exc
+                                f"new {what} was not saved to {path}: {exc}") from exc
         return result
 
     def status(self, every=False):
