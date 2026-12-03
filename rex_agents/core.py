@@ -835,7 +835,7 @@ class Integration:
                 # claude --resume with no transcript exits at once, which would look like a resumed worker that quit.
                 # The worker resolves a relative CLAUDE_CONFIG_DIR in its cwd, and the default under its own HOME.
                 home = next((v for k, _, v in reversed(env) if k == "HOME"), None) or Path.home()
-                projects = (directory/Path(config_dir).expanduser() if config_dir else Path(home)/".claude")/"projects"
+                projects = (directory/Path(config_dir).expanduser() if config_dir else directory/home/".claude")/"projects"
                 if not any(p.is_file() for p in projects.glob(f"*/{glob.escape(resume)}.jsonl")):
                     raise Error(f"Worker {name}'s conversation has no transcript at {projects}/*/{resume}.jsonl, "
                                 f"so Claude cannot resume it; launch it again instead")
