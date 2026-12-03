@@ -1392,6 +1392,15 @@ class ResumeTests(Base):
         with self.assertRaisesRegex(Error, "no transcript"):
             self.app.resume("w1", env=[f"CLAUDE_CONFIG_DIR={other}"])
         self.assertEqual((len(self.app.splits()), (self.record("w1"), self.record("w2"))), (2, records))
+        # A relative config dir is the worker's cwd's, a default one the worker's HOME's; a directory is no transcript.
+        self.transcript(self.cwd/"rel")
+        self.app.drop(self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=rel"])["block_ids"][0])
+        self.transcript()  # the driver's HOME has it; the worker's does not
+        with self.assertRaisesRegex(Error, "no transcript"):
+            self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=", f"HOME={other}"])
+        (other/".claude/projects/p"/f"{SID}.jsonl").mkdir(parents=True)
+        with self.assertRaisesRegex(Error, "no transcript"):
+            self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=", f"HOME={other}"])
         # A live pane, or a bad env, gets launch's own error first.
         block = self.launch("w3")["block_ids"][0]
         with self.assertRaisesRegex(Error, "already has a Rex pane"):
