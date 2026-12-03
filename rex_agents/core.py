@@ -3,6 +3,7 @@ import contextlib
 import copy
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -959,6 +960,14 @@ class Integration:
                 keys = {k for k, sep, _ in parts if sep}
                 saved["env"] = flags["env"] = [e for e in flags["env"] or () if e.partition("=")[0] not in keys] + \
                     ["".join(p) for p in parts if not (p[1] and not p[2])]
+            if data.get("kind") == "claude" and not flags["host"]:
+                # claude --resume with no transcript exits at once, which would look like a resumed worker that quit.
+                config = next((v for k, _, v in (e.partition("=") for e in reversed(flags["env"] or ()))
+                               if k == "CLAUDE_CONFIG_DIR"), None) or os.environ.get("CLAUDE_CONFIG_DIR")
+                projects = (Path(config).expanduser() if config else Path.home()/".claude")/"projects"
+                if not any(projects.glob(f"*/{glob.escape(data['id'])}.jsonl")):
+                    raise Error(f"Worker {name}'s conversation has no transcript at {projects}/*/{data['id']}.jsonl, "
+                                f"so Claude cannot resume it; launch it again instead")
             try:
                 # A recorded label is only the fallback for a recorded anchor, so a live anchor takes the worker.
                 result = self.launch(name, task=task, resume=data["id"],
