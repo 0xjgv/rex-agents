@@ -1392,6 +1392,13 @@ class ResumeTests(Base):
         with self.assertRaisesRegex(Error, "no transcript"):
             self.app.resume("w1", env=[f"CLAUDE_CONFIG_DIR={other}"])
         self.assertEqual((len(self.app.splits()), (self.record("w1"), self.record("w2"))), (2, records))
+        # A live pane, or a bad env, gets launch's own error first.
+        block = self.launch("w3")["block_ids"][0]
+        with self.assertRaisesRegex(Error, "already has a Rex pane"):
+            self.app.resume("w3")
+        self.app.drop(block)
+        with self.assertRaisesRegex(Error, "Invalid --env"):
+            self.app.resume("w3", env=["A=x\ny"])
         self.transcript(other)
         self.app.resume("w2")
         self.assertIn("--resume", self.argv(self.app.requests[-1]))
@@ -2053,6 +2060,8 @@ class HostTests(Base):
         self.agent()
         first = self.launch("w1", host="mini", task="first")
         self.app.on("mini").drop(first["block_ids"][0])
+        # Its transcript lives on mini, so none here does not stop it.
+        (self.home/".claude/projects/p"/f"{SID}.jsonl").unlink()
         again = self.app.resume("w1", task="again")
         self.assertEqual((self.app.calls[-1], again["session_id"], again["host"]),
                          (("api", "call", "session.new_window", "-"), first["session_id"], "mini"))

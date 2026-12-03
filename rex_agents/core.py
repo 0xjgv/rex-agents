@@ -753,7 +753,8 @@ class Integration:
             (models if key == "model" else efforts).add(str(value))
         check_limits(models, efforts - {None})
         # A Claude worker runs on its driver's login, settings, and hooks; the pane alone would start on the default ones.
-        config_dir = next((value for key, _, value in env if key == "CLAUDE_CONFIG_DIR"), None)
+        # /usr/bin/env applies its entries in order, so the last one wins.
+        config_dir = next((value for key, _, value in reversed(env) if key == "CLAUDE_CONFIG_DIR"), None)
         if kind == "claude" and not config_dir and (config_dir := os.environ.get("CLAUDE_CONFIG_DIR")):
             env.append(("CLAUDE_CONFIG_DIR", "=", config_dir))
         if host is None:
@@ -830,6 +831,12 @@ class Integration:
                 named = named + self.on(last).panes()
             if any((worker := parse(b.get("label"))) and worker[1] == name for b in named):
                 raise Error(f"Worker {name} already has a Rex pane; close it before relaunching")
+            if resume and kind == "claude" and host is None:
+                # claude --resume with no transcript exits at once, which would look like a resumed worker that quit.
+                projects = (Path(config_dir).expanduser() if config_dir else Path.home()/".claude")/"projects"
+                if not any(projects.glob(f"*/{glob.escape(resume)}.jsonl")):
+                    raise Error(f"Worker {name}'s conversation has no transcript at {projects}/*/{resume}.jsonl, "
+                                f"so Claude cannot resume it; launch it again instead")
             # The worker opens beside the driver, or beside one of the driver's own workers.
             anchor = driver
             if beside:
@@ -960,14 +967,6 @@ class Integration:
                 keys = {k for k, sep, _ in parts if sep}
                 saved["env"] = flags["env"] = [e for e in flags["env"] or () if e.partition("=")[0] not in keys] + \
                     ["".join(p) for p in parts if not (p[1] and not p[2])]
-            if data.get("kind") == "claude" and not flags["host"]:
-                # claude --resume with no transcript exits at once, which would look like a resumed worker that quit.
-                config = next((v for k, _, v in (e.partition("=") for e in reversed(flags["env"] or ()))
-                               if k == "CLAUDE_CONFIG_DIR"), None) or os.environ.get("CLAUDE_CONFIG_DIR")
-                projects = (Path(config).expanduser() if config else Path.home()/".claude")/"projects"
-                if not any(projects.glob(f"*/{glob.escape(data['id'])}.jsonl")):
-                    raise Error(f"Worker {name}'s conversation has no transcript at {projects}/*/{data['id']}.jsonl, "
-                                f"so Claude cannot resume it; launch it again instead")
             try:
                 # A recorded label is only the fallback for a recorded anchor, so a live anchor takes the worker.
                 result = self.launch(name, task=task, resume=data["id"],
