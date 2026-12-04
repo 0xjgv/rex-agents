@@ -247,6 +247,12 @@ class Base(unittest.TestCase):
         self.app = Fake(self.tmp/"cache", server="unix:s", session="session:a")
         self.app.block = self.driver = self.app.add("session:a")
         self.app.layouts["session:a"] = {"block_id": self.driver}
+        self.transcript()
+
+    def transcript(self, config=None):
+        """The pinned conversation's transcript, which a Claude resume needs, under config or the default ~/.claude."""
+        (path := (config or self.home/".claude")/"projects"/"p"/f"{SID}.jsonl").parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
 
     def agent(self, kind="claude-code", native_id="drv"):
         os.environ[IDENTITY[kind]] = native_id
@@ -1320,6 +1326,7 @@ class ResumeTests(Base):
         self.agent()
         old, new = self.home/"old", self.home/"new"
         self.app.drop(self.launch("w1", env=["A=1", f"CLAUDE_CONFIG_DIR={old}", "B=2"])["block_ids"][0])
+        self.transcript(new)
         block = self.app.resume("w1", env=[f"CLAUDE_CONFIG_DIR={new}"])["block_ids"][0]
         prefix = ["/usr/bin/env", "A=1", "B=2", f"CLAUDE_CONFIG_DIR={new}"]
         self.assertEqual(self.argv(self.app.splits()[-1])[:4], prefix)
@@ -1369,6 +1376,41 @@ class ResumeTests(Base):
         with mock.patch.object(cli, "Integration", return_value=self.app), mock.patch("sys.stdout"):
             self.assertEqual(cli.main(["resume", "--name", "w1", "--env", "A=2", "--env", "C=3"]), 0)
         self.assertEqual(self.record("w1")["env"], ["A=2", "C=3"])
+
+    def test_resume_refuses_a_claude_conversation_with_no_transcript(self):
+        self.agent()
+        other = self.home/"other"
+        self.app.drop(self.launch("w1")["block_ids"][0])
+        self.app.drop(self.launch("w2", env=[f"CLAUDE_CONFIG_DIR={other}"])["block_ids"][0])
+        records = self.record("w1"), self.record("w2")
+        (self.home/".claude/projects/p"/f"{SID}.jsonl").unlink()
+        for name, root in (("w1", self.home/".claude"), ("w2", other)):
+            with self.assertRaises(Error) as caught:
+                self.app.resume(name)
+            self.assertIn(str(root/"projects"/"*"/f"{SID}.jsonl"), str(caught.exception))
+        # A new CLAUDE_CONFIG_DIR needs the transcript too.
+        with self.assertRaisesRegex(Error, "no transcript"):
+            self.app.resume("w1", env=[f"CLAUDE_CONFIG_DIR={other}"])
+        self.assertEqual((len(self.app.splits()), (self.record("w1"), self.record("w2"))), (2, records))
+        # A relative config dir is the worker's cwd's, a default one the worker's HOME's; a directory is no transcript.
+        self.transcript(self.cwd/"rel")
+        self.app.drop(self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=rel"])["block_ids"][0])
+        self.transcript()  # the driver's HOME has it; the worker's does not
+        with self.assertRaisesRegex(Error, "no transcript"):
+            self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=", f"HOME={other}"])
+        (other/".claude/projects/p"/f"{SID}.jsonl").mkdir(parents=True)
+        with self.assertRaisesRegex(Error, "no transcript"):
+            self.app.resume("w1", env=["CLAUDE_CONFIG_DIR=", f"HOME={other}"])
+        # A live pane, or a bad env, gets launch's own error first.
+        block = self.launch("w3")["block_ids"][0]
+        with self.assertRaisesRegex(Error, "already has a Rex pane"):
+            self.app.resume("w3")
+        self.app.drop(block)
+        with self.assertRaisesRegex(Error, "Invalid --env"):
+            self.app.resume("w3", env=["A=x\ny"])
+        self.transcript(other)
+        self.app.resume("w2")
+        self.assertIn("--resume", self.argv(self.app.requests[-1]))
 
     def test_resume_refuses_while_the_worker_has_a_pane(self):
         self.agent()
@@ -2027,6 +2069,8 @@ class HostTests(Base):
         self.agent()
         first = self.launch("w1", host="mini", task="first")
         self.app.on("mini").drop(first["block_ids"][0])
+        # Its transcript lives on mini, so none here does not stop it.
+        (self.home/".claude/projects/p"/f"{SID}.jsonl").unlink()
         again = self.app.resume("w1", task="again")
         self.assertEqual((self.app.calls[-1], again["session_id"], again["host"]),
                          (("api", "call", "session.new_window", "-"), first["session_id"], "mini"))
