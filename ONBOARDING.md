@@ -24,7 +24,7 @@ When done, send your result with MCP send_message to person/driver-session.
 TASK
 
 rex-agents launch --name reviewer --cwd /Users/juan/Code/rex-agents \
-  --model claude-opus-5-5 --effort xhigh --task-file /tmp/review-task.txt
+  --model claude-opus-5-6 --effort xhigh --task-file /tmp/review-task.txt
 ```
 
 `--model` is required. An omitted `--effort` inherits native settings. Repeat `--env KEY=VALUE` to set variables in the worker; Codex workers also pass them to their tool shells. Keys match `[A-Za-z_][A-Za-z0-9_]*`; values hold no NUL or newline. `--permission-mode MODE` starts a Claude worker in that Claude Code permission mode, such as `bypassPermissions`; a Codex worker refuses it. Omitted, the worker takes its settings' mode and may stop on a permission prompt in its pane. `--disallowed-tools TOOL [TOOL ...]` removes those tools from a Claude worker, so their schemas leave every request; a Codex worker refuses it. Selectors change no global defaults or permissions. The directory must exist. The launcher creates no worktree. It passes the task once as one argument; nothing evaluates it as shell code. Names use letters, digits, underscores, or hyphens, up to 64 characters.
@@ -47,7 +47,7 @@ With no placement option, workers open in the driver's tab, in balanced columns 
 
 ```sh
 rex-agents launch --name mini-review --host mini --cwd '~/Code/rex-agents' \
-  --model claude-opus-5-5 --effort high --task-file /tmp/review-task.txt
+  --model claude-opus-5-6 --effort high --task-file /tmp/review-task.txt
 ```
 
 Before the first launch to a host:
