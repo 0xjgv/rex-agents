@@ -14,13 +14,13 @@ Never rename a Rex session, tab, or pane: no `rex session rename`, even when Rex
 
 | Name | Model | Runs in |
 |---|---|---|
-| opus | `claude-opus-5-5` | Claude Code |
+| opus | `claude-opus-5-6` | Claude Code |
 | fable | `claude-fable-5-2` | Claude Code |
-| sonnet | `claude-sonnet-5-5` | Claude Code |
+| sonnet | `claude-sonnet-5-6` | Claude Code |
 | haiku | `claude-haiku-5-5` | Claude Code |
 | sol | `gpt-6.2-sol` | Codex |
 | terra | `gpt-6.1-terra` | Codex |
-| astra | `gpt-6.2-astra` | Codex |
+| astra | `gpt-6.3-astra` | Codex |
 | luna | `gpt-6-luna` | Codex |
 
 Claude models run in Claude Code and GPT models run in Codex. Honor any model, harness, effort, worker count, or cross-harness comparison the user requests. For choices the user leaves open, start with the role defaults below. You may change the model, harness, effort, or worker count to fit the task. When you change a default, give the user a one-sentence reason with your picks.
